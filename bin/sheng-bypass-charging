@@ -27,7 +27,7 @@ LIMIT_MIN = 20
 LIMIT_MAX = 100
 
 DEFAULT_SYSFS_ROOT = "/sys/class/power_supply"
-DEFAULT_CONFIG_PATH = "/etc/xiaomi-sheng-bypass.conf"
+DEFAULT_CONFIG_PATH = "/etc/xiaomi-sheng-bypass-charging.conf"
 DEFAULT_BAT_NAME = "qcom-battmgr-bat"
 DEFAULT_USB_NAME = "qcom-battmgr-usb"
 
@@ -37,10 +37,10 @@ class BypassError(Exception):
 
 
 def get_paths() -> tuple[Path, Path, Path]:
-    sysfs_root = Path(os.environ.get("SHENG_BYPASS_SYSFS_ROOT", DEFAULT_SYSFS_ROOT))
-    bat_name = os.environ.get("SHENG_BYPASS_BAT_NAME", DEFAULT_BAT_NAME)
-    usb_name = os.environ.get("SHENG_BYPASS_USB_NAME", DEFAULT_USB_NAME)
-    config_path = Path(os.environ.get("SHENG_BYPASS_CONFIG", DEFAULT_CONFIG_PATH))
+    sysfs_root = Path(os.environ.get("SHENG_BYPASS_CHARGING_SYSFS_ROOT", DEFAULT_SYSFS_ROOT))
+    bat_name = os.environ.get("SHENG_BYPASS_CHARGING_BAT_NAME", DEFAULT_BAT_NAME)
+    usb_name = os.environ.get("SHENG_BYPASS_CHARGING_USB_NAME", DEFAULT_USB_NAME)
+    config_path = Path(os.environ.get("SHENG_BYPASS_CHARGING_CONFIG", DEFAULT_CONFIG_PATH))
     return sysfs_root / bat_name, sysfs_root / usb_name, config_path
 
 
@@ -66,7 +66,7 @@ def write_sysfs(path: Path, value: str) -> None:
         raise BypassError(
             f"sysfs node not found: {path}\n"
             "The patched qcom_battmgr module does not appear to be loaded.\n"
-            "Run `sheng-bypass doctor` for diagnostics."
+            "Run `sheng-bypass-charging doctor` for diagnostics."
         )
     try:
         path.write_text(f"{value}\n", encoding="utf-8")
@@ -74,7 +74,7 @@ def write_sysfs(path: Path, value: str) -> None:
         raise BypassError(
             f"permission denied writing {path}.\n"
             "Either run with sudo, or install the udev rule "
-            "`90-xiaomi-sheng-bypass.rules` and ensure your user is in "
+            "`90-xiaomi-sheng-bypass-charging.rules` and ensure your user is in "
             "the `wheel`, `sudo`, or `plugdev` group."
         ) from exc
     except OSError as exc:
@@ -155,9 +155,9 @@ def load_config(config_path: Path) -> dict[str, Any]:
 
 def save_config(config_path: Path, mode: str, limit: int) -> None:
     content = (
-        "# Configuration for xiaomi-sheng-bypass (Xiaomi Pad 6S Pro 12.4 / sheng)\n"
-        "# Applied at boot by xiaomi-sheng-bypass.service "
-        "(or manually via `sheng-bypass apply-config`).\n"
+        "# Configuration for xiaomi-sheng-bypass-charging (Xiaomi Pad 6S Pro 12.4 / sheng)\n"
+        "# Applied at boot by xiaomi-sheng-bypass-charging.service "
+        "(or manually via `sheng-bypass-charging apply-config`).\n"
         "#\n"
         "# MODE: auto | inhibit-charge | inhibit-charge-awake\n"
         f"MODE={mode}\n"
@@ -294,7 +294,7 @@ def compute_verdict(
             return "ACTIVE (hardware bypass: ~0 mA battery, USB powering system)"
         if bat_current_ma < -50.0:
             return "SUPPLEMENTING (bypass active, load exceeds USB input)"
-        return "INHIBIT REQUESTED BUT CHARGING (run `sheng-bypass on` to re-apply)"
+        return "INHIBIT REQUESTED BUT CHARGING (run `sheng-bypass-charging on` to re-apply)"
 
     if bat_current_ma > 50.0:
         return "CHARGING"
@@ -419,7 +419,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd:
-        raise BypassError("no command specified. Usage: sheng-bypass run [--awake] -- <command...>")
+        raise BypassError("no command specified. Usage: sheng-bypass-charging run [--awake] -- <command...>")
 
     bat_dir, _, _ = get_paths()
     beh_path = bat_dir / "charge_behaviour"
@@ -460,7 +460,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         try:
             set_mode(bat_dir, prev_mode)
         except BypassError as restore_err:
-            print(f"sheng-bypass: warning: failed to restore mode {prev_mode}: {restore_err}", file=sys.stderr)
+            print(f"sheng-bypass-charging: warning: failed to restore mode {prev_mode}: {restore_err}", file=sys.stderr)
 
     if rc < 0:
         return 128 + (-rc)
@@ -515,7 +515,7 @@ def cmd_apply_config(args: argparse.Namespace) -> int:
     if not beh_path.exists():
         if args.ignore_missing:
             print(
-                f"sheng-bypass: {beh_path} not present; skipping boot config apply.",
+                f"sheng-bypass-charging: {beh_path} not present; skipping boot config apply.",
                 file=sys.stderr,
             )
             return 0
@@ -598,7 +598,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
             report(
                 "WARN",
                 f"Write access ({label})",
-                "not writable without sudo (install udev rule 90-xiaomi-sheng-bypass.rules)",
+                "not writable without sudo (install udev rule 90-xiaomi-sheng-bypass-charging.rules)",
             )
 
     if config_path.exists():
@@ -624,7 +624,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="sheng-bypass",
+        prog="sheng-bypass-charging",
         description="Hardware bypass charging & charge-limit CLI for Xiaomi Pad 6S Pro 12.4 (sheng).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
@@ -679,7 +679,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_persist = sub.add_parser(
         "persist",
-        help="Save boot-time default MODE/LIMIT to /etc/xiaomi-sheng-bypass.conf.",
+        help="Save boot-time default MODE/LIMIT to /etc/xiaomi-sheng-bypass-charging.conf.",
     )
     p_persist.add_argument("--mode", choices=VALID_MODES, help="Default charge_behaviour mode.")
     p_persist.add_argument("--limit", help="Default charge cap (20..100 or 'off').")
@@ -692,7 +692,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_apply = sub.add_parser(
         "apply-config",
-        help="Apply /etc/xiaomi-sheng-bypass.conf (used by xiaomi-sheng-bypass.service).",
+        help="Apply /etc/xiaomi-sheng-bypass-charging.conf (used by xiaomi-sheng-bypass-charging.service).",
     )
     p_apply.add_argument(
         "--wait",
@@ -719,7 +719,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args)
     except BypassError as exc:
-        print(f"sheng-bypass: error: {exc}", file=sys.stderr)
+        print(f"sheng-bypass-charging: error: {exc}", file=sys.stderr)
         return 1
 
 

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Install or uninstall the built qcom_battmgr.ko(.zst) override into
-# /usr/lib/modules/<krel>/updates/xiaomi-sheng-bypass/ so depmod prioritizes it
+# /usr/lib/modules/<krel>/updates/xiaomi-sheng-bypass-charging/ so depmod prioritizes it
 # over the stock kernel/drivers/power/supply/qcom_battmgr.ko.zst without
 # overwriting kernel-package-owned files.
 
@@ -52,7 +52,7 @@ if [[ ! -d "$MOD_BASE" ]]; then
   exit 1
 fi
 
-UPDATES_DIR="${MOD_BASE}/updates/xiaomi-sheng-bypass"
+UPDATES_DIR="${MOD_BASE}/updates/xiaomi-sheng-bypass-charging"
 
 if [[ "$ACTION" == "uninstall" ]]; then
   rm -f "${UPDATES_DIR}/qcom_battmgr.ko" "${UPDATES_DIR}/qcom_battmgr.ko.zst"

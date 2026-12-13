@@ -5,7 +5,7 @@ set -euo pipefail
 # sm8550-mainline kernel build directory without modifying the kernel source tree.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PATCH_FILE="${REPO_ROOT}/kernel/0001-power-supply-qcom_battmgr-xiaomi-sm8550-bypass-and-threshold.patch"
+PATCH_FILE="${REPO_ROOT}/kernel/0001-power-supply-qcom_battmgr-xiaomi-sm8550-bypass-charging-and-threshold.patch"
 OUT_DIR="${REPO_ROOT}/build"
 
 KSRC=""

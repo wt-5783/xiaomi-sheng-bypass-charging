@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Install or uninstall xiaomi-sheng-bypass userspace components:
-#   - /usr/bin/sheng-bypass
-#   - /etc/xiaomi-sheng-bypass.conf (preserved if already present)
-#   - /usr/lib/udev/rules.d/90-xiaomi-sheng-bypass.rules
-#   - /usr/lib/systemd/system/xiaomi-sheng-bypass.service
+# Install or uninstall xiaomi-sheng-bypass-charging userspace components:
+#   - /usr/bin/sheng-bypass-charging
+#   - /etc/xiaomi-sheng-bypass-charging.conf (preserved if already present)
+#   - /usr/lib/udev/rules.d/90-xiaomi-sheng-bypass-charging.rules
+#   - /usr/lib/systemd/system/xiaomi-sheng-bypass-charging.service
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ACTION="install"
@@ -43,39 +43,39 @@ fi
 
 if [[ "$ACTION" == "uninstall" ]]; then
   if [[ "$NO_SYSTEMD" -eq 0 && -d /run/systemd/system ]]; then
-    systemctl disable --now xiaomi-sheng-bypass.service 2>/dev/null || true
+    systemctl disable --now xiaomi-sheng-bypass-charging.service 2>/dev/null || true
   fi
-  rm -f "${DESTDIR}/usr/bin/sheng-bypass"
-  rm -f "${DESTDIR}/usr/lib/udev/rules.d/90-xiaomi-sheng-bypass.rules"
-  rm -f "${DESTDIR}/usr/lib/systemd/system/xiaomi-sheng-bypass.service"
+  rm -f "${DESTDIR}/usr/bin/sheng-bypass-charging"
+  rm -f "${DESTDIR}/usr/lib/udev/rules.d/90-xiaomi-sheng-bypass-charging.rules"
+  rm -f "${DESTDIR}/usr/lib/systemd/system/xiaomi-sheng-bypass-charging.service"
   if [[ "$NO_SYSTEMD" -eq 0 && -d /run/systemd/system ]]; then
     systemctl daemon-reload 2>/dev/null || true
     udevadm control --reload-rules 2>/dev/null || true
   fi
-  echo "Uninstalled xiaomi-sheng-bypass userspace files (preserved ${DESTDIR}/etc/xiaomi-sheng-bypass.conf)."
+  echo "Uninstalled xiaomi-sheng-bypass-charging userspace files (preserved ${DESTDIR}/etc/xiaomi-sheng-bypass-charging.conf)."
   exit 0
 fi
 
-install -Dm755 "${REPO_ROOT}/bin/sheng-bypass" \
-  "${DESTDIR}/usr/bin/sheng-bypass"
-install -Dm644 "${REPO_ROOT}/udev/90-xiaomi-sheng-bypass.rules" \
-  "${DESTDIR}/usr/lib/udev/rules.d/90-xiaomi-sheng-bypass.rules"
-install -Dm644 "${REPO_ROOT}/systemd/xiaomi-sheng-bypass.service" \
-  "${DESTDIR}/usr/lib/systemd/system/xiaomi-sheng-bypass.service"
+install -Dm755 "${REPO_ROOT}/bin/sheng-bypass-charging" \
+  "${DESTDIR}/usr/bin/sheng-bypass-charging"
+install -Dm644 "${REPO_ROOT}/udev/90-xiaomi-sheng-bypass-charging.rules" \
+  "${DESTDIR}/usr/lib/udev/rules.d/90-xiaomi-sheng-bypass-charging.rules"
+install -Dm644 "${REPO_ROOT}/systemd/xiaomi-sheng-bypass-charging.service" \
+  "${DESTDIR}/usr/lib/systemd/system/xiaomi-sheng-bypass-charging.service"
 
-if [[ -n "$DESTDIR" || ! -f "${DESTDIR}/etc/xiaomi-sheng-bypass.conf" ]]; then
-  install -Dm644 "${REPO_ROOT}/config/xiaomi-sheng-bypass.conf" \
-    "${DESTDIR}/etc/xiaomi-sheng-bypass.conf"
+if [[ -n "$DESTDIR" || ! -f "${DESTDIR}/etc/xiaomi-sheng-bypass-charging.conf" ]]; then
+  install -Dm644 "${REPO_ROOT}/config/xiaomi-sheng-bypass-charging.conf" \
+    "${DESTDIR}/etc/xiaomi-sheng-bypass-charging.conf"
 else
-  echo "Preserving existing ${DESTDIR}/etc/xiaomi-sheng-bypass.conf"
+  echo "Preserving existing ${DESTDIR}/etc/xiaomi-sheng-bypass-charging.conf"
 fi
 
 if [[ "$NO_SYSTEMD" -eq 0 && -d /run/systemd/system ]]; then
   systemctl daemon-reload
-  systemctl enable xiaomi-sheng-bypass.service
+  systemctl enable xiaomi-sheng-bypass-charging.service
   udevadm control --reload-rules
   udevadm trigger --subsystem-match=power_supply --sysname-match=qcom-battmgr-bat || true
-  echo "Enabled xiaomi-sheng-bypass.service and reloaded udev rules."
+  echo "Enabled xiaomi-sheng-bypass-charging.service and reloaded udev rules."
 fi
 
-echo "Installed xiaomi-sheng-bypass userspace tools."
+echo "Installed xiaomi-sheng-bypass-charging userspace tools."

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build a Debian/Ubuntu .deb package for xiaomi-sheng-bypass userspace tools.
+# Build a Debian/Ubuntu .deb package for xiaomi-sheng-bypass-charging userspace tools.
 # Compatible with both `dpkg -i` on debian-sheng and `deb2pkg.sh` on archlinux-sheng.
 # Uses `dpkg-deb` when available, or falls back to standard `ar` + `tar` on Arch.
 

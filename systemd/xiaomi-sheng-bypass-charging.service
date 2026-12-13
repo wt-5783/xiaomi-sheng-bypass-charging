@@ -5,7 +5,7 @@ Wants=local-fs.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/sheng-bypass apply-config --wait 15 --ignore-missing
+ExecStart=/usr/bin/sheng-bypass-charging apply-config --wait 15 --ignore-missing
 RemainAfterExit=yes
 
 [Install]

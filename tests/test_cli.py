@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for bin/sheng-bypass using a mocked sysfs tree."""
+"""Unit tests for bin/sheng-bypass-charging using a mocked sysfs tree."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import time
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CLI_PATH = REPO_ROOT / "bin" / "sheng-bypass"
+CLI_PATH = REPO_ROOT / "bin" / "sheng-bypass-charging"
 
 
 class ShengBypassCLITest(unittest.TestCase):
@@ -26,7 +26,7 @@ class ShengBypassCLITest(unittest.TestCase):
         self.usb = self.sysfs / "qcom-battmgr-usb"
         self.bat.mkdir(parents=True)
         self.usb.mkdir(parents=True)
-        self.cfg = self.root / "etc" / "xiaomi-sheng-bypass.conf"
+        self.cfg = self.root / "etc" / "xiaomi-sheng-bypass-charging.conf"
 
         # Default mocked patched-kernel state: 85% SOC, USB PD online, charging
         self._write(self.bat / "charge_behaviour", "[auto] inhibit-charge inhibit-charge-awake\n")
@@ -53,8 +53,8 @@ class ShengBypassCLITest(unittest.TestCase):
 
     def run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
-        env["SHENG_BYPASS_SYSFS_ROOT"] = str(self.sysfs)
-        env["SHENG_BYPASS_CONFIG"] = str(self.cfg)
+        env["SHENG_BYPASS_CHARGING_SYSFS_ROOT"] = str(self.sysfs)
+        env["SHENG_BYPASS_CHARGING_CONFIG"] = str(self.cfg)
         return subprocess.run(
             [sys.executable, str(CLI_PATH), *args],
             env=env,
@@ -151,8 +151,8 @@ class ShengBypassCLITest(unittest.TestCase):
         self._write(beh, "auto inhibit-charge [inhibit-charge-awake]\n")
 
         env = os.environ.copy()
-        env["SHENG_BYPASS_SYSFS_ROOT"] = str(self.sysfs)
-        env["SHENG_BYPASS_CONFIG"] = str(self.cfg)
+        env["SHENG_BYPASS_CHARGING_SYSFS_ROOT"] = str(self.sysfs)
+        env["SHENG_BYPASS_CHARGING_CONFIG"] = str(self.cfg)
         with subprocess.Popen(
             [sys.executable, str(CLI_PATH), "run", "--", sys.executable, "-c", "import time; time.sleep(30)"],
             env=env,
