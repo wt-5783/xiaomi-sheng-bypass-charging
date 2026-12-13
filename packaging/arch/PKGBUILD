@@ -1,0 +1,25 @@
+# Maintainer: wt-5783 <wt-5783@users.noreply.github.com>
+pkgname=xiaomi-sheng-bypass
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Hardware bypass charging and charge-limit tools for Xiaomi Pad 6S Pro 12.4 (sheng)"
+arch=('any')
+url="https://github.com/wt-5783/xiaomi-sheng-bypass"
+license=('GPL-2.0-only')
+depends=('python' 'systemd')
+backup=('etc/xiaomi-sheng-bypass.conf')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+
+  install -Dm755 bin/sheng-bypass "${pkgdir}/usr/bin/sheng-bypass"
+  install -Dm644 config/xiaomi-sheng-bypass.conf "${pkgdir}/etc/xiaomi-sheng-bypass.conf"
+  install -Dm644 udev/90-xiaomi-sheng-bypass.rules \
+    "${pkgdir}/usr/lib/udev/rules.d/90-xiaomi-sheng-bypass.rules"
+  install -Dm644 systemd/xiaomi-sheng-bypass.service \
+    "${pkgdir}/usr/lib/systemd/system/xiaomi-sheng-bypass.service"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

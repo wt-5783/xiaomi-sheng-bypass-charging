@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run CLI unit tests
+        run: python3 -W error -m unittest discover -s tests -v
+
+      - name: Check shell script syntax
+        run: |
+          bash -n scripts/*.sh packaging/deb/build-deb.sh packaging/arch/PKGBUILD
+          sh -n packaging/deb/DEBIAN/postinst packaging/deb/DEBIAN/postrm
+
+      - name: Build and inspect .deb package
+        run: |
+          ./packaging/deb/build-deb.sh
+          dpkg-deb --info dist/xiaomi-sheng-bypass_*.deb
+          dpkg-deb --contents dist/xiaomi-sheng-bypass_*.deb

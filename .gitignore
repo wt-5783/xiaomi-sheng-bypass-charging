@@ -1,0 +1,16 @@
+# Build outputs and temporary files
+build/
+dist/
+*.deb
+*.pkg.tar.*
+*.ko
+*.ko.zst
+*.o
+*.mod
+*.mod.c
+*.order
+*.symvers
+.tmp_versions/
+__pycache__/
+*.pyc
+.pytest_cache/

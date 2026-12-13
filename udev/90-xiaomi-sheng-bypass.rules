@@ -1,0 +1,5 @@
+# Xiaomi Pad 6S Pro 12.4 (sheng) hardware bypass charging & charge-limit control
+# Allow local desktop users in wheel (Arch) or sudo/plugdev (Debian/Ubuntu) to
+# toggle standard Linux power_supply bypass/limit sysfs nodes without sudo.
+ACTION=="add|change", SUBSYSTEM=="power_supply", KERNEL=="qcom-battmgr-bat", \
+  RUN+="/bin/sh -c 'for g in wheel sudo plugdev; do if getent group $g >/dev/null 2>&1; then chgrp $g /sys/class/power_supply/qcom-battmgr-bat/charge_behaviour /sys/class/power_supply/qcom-battmgr-bat/charge_control_end_threshold 2>/dev/null; chmod 0664 /sys/class/power_supply/qcom-battmgr-bat/charge_behaviour /sys/class/power_supply/qcom-battmgr-bat/charge_control_end_threshold 2>/dev/null; break; fi; done'"

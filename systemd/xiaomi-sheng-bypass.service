@@ -1,0 +1,12 @@
+[Unit]
+Description=Apply Xiaomi Pad 6S Pro (sheng) bypass charging & charge limit defaults
+After=sys-class-power_supply-qcom\x2dbattmgr\x2dbat.device local-fs.target
+Wants=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/sheng-bypass apply-config --wait 15 --ignore-missing
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
