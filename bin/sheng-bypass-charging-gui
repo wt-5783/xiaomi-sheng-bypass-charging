@@ -3,8 +3,12 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
+
+# Avoid Adreno/Turnip Vulkan tile-shadow artifacts in GTK4 unless user explicitly chose a renderer.
+os.environ.setdefault("GSK_RENDERER", "gl")
 
 
 def _bootstrap() -> None:

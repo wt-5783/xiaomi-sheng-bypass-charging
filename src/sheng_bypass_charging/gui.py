@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import math
 import os
 from pathlib import Path
@@ -10,6 +11,9 @@ import subprocess
 import sys
 import threading
 from typing import Any
+
+# Set safe GL renderer default if invoked via `sheng-bypass-charging gui` before GTK loads.
+os.environ.setdefault("GSK_RENDERER", "gl")
 
 import cairo
 import gi
@@ -47,26 +51,9 @@ TRAY_SERVICE = "xiaomi-sheng-bypass-charging-tray.service"
 
 MODE_EXPLANATIONS = {
     "auto": "正常充电模式：遵循下方电量上限保护（100% 表示不限制）。",
-    "inhibit-charge": "持续硬件旁路：只要接通 USB-C，电池电流保持 ~0 mA；重插充电器或休眠唤醒后仍保持旁路。",
-    "inhibit-charge-awake": "亮屏旁路模式：使用期间 USB 直供不充电（~0 mA），合盖/休眠时自动恢复充电，唤醒后切回旁路。",
+    "inhibit-charge": "持续硬件旁路：接通 USB-C 时电池电流保持 ~0 mA；重插充电器或休眠唤醒后仍保持旁路。",
+    "inhibit-charge-awake": "亮屏旁路模式：使用期间 USB 直供不充电（~0 mA），合盖/休眠自动恢复充电，唤醒切回旁路。",
 }
-
-
-def _hex_to_rgb(hex_color: str) -> tuple[float, float, float]:
-    h = hex_color.lstrip("#")
-    if len(h) != 6:
-        return (0.204, 0.827, 0.600)
-    return (
-        int(h[0:2], 16) / 255.0,
-        int(h[2:4], 16) / 255.0,
-        int(h[4:6], 16) / 255.0,
-    )
-
-
-def _contrast_fg_for_hex(hex_color: str) -> str:
-    r, g, b = _hex_to_rgb(hex_color)
-    lum = 0.299 * r + 0.587 * g + 0.114 * b
-    return "#091118" if lum >= 0.58 else "#ffffff"
 
 
 def _draw_rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
@@ -79,89 +66,155 @@ def _draw_rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float
     cr.close_path()
 
 
-class PowerFlowCanvas(Gtk.DrawingArea):
-    """Animated vector hardware power-path diagram (USB-C -> PM8550B Buck -> System / Battery)."""
+def _cubic_bezier(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    p3: tuple[float, float],
+    t: float,
+) -> tuple[float, float]:
+    u = 1.0 - t
+    tt = t * t
+    uu = u * u
+    uuu = uu * u
+    ttt = tt * t
+    x = uuu * p0[0] + 3 * uu * t * p1[0] + 3 * u * tt * p2[0] + ttt * p3[0]
+    y = uuu * p0[1] + 3 * uu * t * p1[1] + 3 * u * tt * p2[1] + ttt * p3[1]
+    return x, y
 
-    def __init__(self, prefer_dark: bool, accent_hex: str) -> None:
+
+def _draw_pango(
+    cr: cairo.Context,
+    x: float,
+    y: float,
+    text: str,
+    font_desc: str,
+    rgba: tuple[float, float, float, float],
+    max_width: float | None = None,
+    center: bool = False,
+) -> None:
+    layout = PangoCairo.create_layout(cr)
+    layout.set_font_description(Pango.FontDescription.from_string(font_desc))
+    layout.set_text(text, -1)
+    if max_width is not None:
+        layout.set_width(int(max_width * Pango.SCALE))
+        layout.set_ellipsize(Pango.EllipsizeMode.END)
+    if center:
+        pw, ph = layout.get_pixel_size()
+        x -= pw / 2.0
+        y -= ph / 2.0
+    cr.set_source_rgba(*rgba)
+    cr.move_to(round(x), round(y))
+    PangoCairo.show_layout(cr, layout)
+
+
+class PowerFlowCanvas(Gtk.DrawingArea):
+    """Crisp Bezier hardware power-path diagram (USB-C -> PM8550B Buck -> System / Battery)."""
+
+    def __init__(self, prefer_dark: bool) -> None:
         super().__init__()
         self.prefer_dark = prefer_dark
-        self.accent_rgb = _hex_to_rgb(accent_hex)
         self.phase = 0.0
         self.status: dict[str, Any] = {}
-        self.set_content_height(152)
+        self.smooth_usb_w: float | None = None
+        self.smooth_bat_ma: float | None = None
+        self.set_content_height(154)
         self.set_hexpand(True)
         self.set_draw_func(self._on_draw)
 
-    def update_status(self, status: dict[str, Any]) -> None:
+    def update_status(
+        self,
+        status: dict[str, Any],
+        smooth_usb_w: float | None,
+        smooth_bat_ma: float | None,
+    ) -> None:
         self.status = status
+        self.smooth_usb_w = smooth_usb_w
+        self.smooth_bat_ma = smooth_bat_ma
         self.queue_draw()
 
     def advance_phase(self) -> None:
-        self.phase = (self.phase + 0.035) % 1.0
+        self.phase = (self.phase + 0.045) % 1.0
         self.queue_draw()
 
-    def _draw_flow_line(
+    def _draw_micro_icon(
         self,
         cr: cairo.Context,
-        x1: float,
-        y1: float,
-        x2: float,
-        y2: float,
+        kind: str,
+        x: float,
+        y: float,
+        rgb: tuple[float, float, float],
+    ) -> None:
+        cr.save()
+        cr.set_source_rgba(*rgb, 0.95)
+        cr.set_line_width(1.3)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        if kind == "usb":
+            _draw_rounded_rect(cr, x, y + 1.5, 9, 6, 2.0)
+            cr.stroke()
+            cr.move_to(x + 9, y + 4.5)
+            cr.line_to(x + 12, y + 4.5)
+            cr.stroke()
+        elif kind == "chip":
+            _draw_rounded_rect(cr, x + 1.5, y + 1, 7, 7, 1.5)
+            cr.stroke()
+            for dy in (3, 6):
+                cr.move_to(x, y + dy)
+                cr.line_to(x + 1.5, y + dy)
+                cr.move_to(x + 8.5, y + dy)
+                cr.line_to(x + 10, y + dy)
+            cr.stroke()
+        elif kind == "sys":
+            _draw_rounded_rect(cr, x, y + 1, 10.5, 7, 1.5)
+            cr.stroke()
+            cr.move_to(x + 3, y + 9.5)
+            cr.line_to(x + 7.5, y + 9.5)
+            cr.stroke()
+        elif kind == "bat":
+            _draw_rounded_rect(cr, x, y + 1.5, 9.5, 6, 1.5)
+            cr.stroke()
+            cr.rectangle(x + 10.2, y + 3.2, 1.4, 2.6)
+            cr.fill()
+        cr.restore()
+
+    def _draw_bezier_rail(
+        self,
+        cr: cairo.Context,
+        p0: tuple[float, float],
+        p3: tuple[float, float],
         color: tuple[float, float, float],
         active: bool,
         reverse: bool = False,
         dashed: bool = False,
-    ) -> None:
+    ) -> tuple[tuple[float, float], tuple[float, float]]:
+        dx = (p3[0] - p0[0]) * 0.52
+        p1 = (p0[0] + dx, p0[1])
+        p2 = (p3[0] - dx, p3[1])
         r, g, b = color
+
         cr.save()
-        cr.set_line_width(2.6 if active else 1.8)
+        cr.set_line_width(2.2 if active else 1.5)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
         if dashed:
-            cr.set_dash([5.0, 5.0])
-        cr.set_source_rgba(r, g, b, 0.38 if active else 0.18)
-        cr.move_to(x1, y1)
-        cr.line_to(x2, y2)
+            cr.set_dash([4.0, 4.0])
+        cr.set_source_rgba(r, g, b, 0.45 if active else 0.24)
+        cr.move_to(*p0)
+        cr.curve_to(p1[0], p1[1], p2[0], p2[1], p3[0], p3[1])
         cr.stroke()
 
         if active and not dashed:
-            # Draw 3 smooth animated energy beads along the pipe
+            # Crisp solid beads (zero translucent alpha halo bleed)
             for i in range(3):
                 t = (self.phase + i / 3.0) % 1.0
                 if reverse:
                     t = 1.0 - t
-                px = x1 + (x2 - x1) * t
-                py = y1 + (y2 - y1) * t
-                cr.set_source_rgba(r, g, b, 0.28)
-                cr.arc(px, py, 6.2, 0, 2 * math.pi)
-                cr.fill()
-                cr.set_source_rgba(r, g, b, 0.96)
-                cr.arc(px, py, 3.0, 0, 2 * math.pi)
+                px, py = _cubic_bezier(p0, p1, p2, p3, t)
+                cr.set_source_rgba(r, g, b, 1.0)
+                cr.arc(round(px) + 0.5, round(py) + 0.5, 2.8, 0, 2 * math.pi)
                 cr.fill()
         cr.restore()
-
-    def _draw_pango_text(
-        self,
-        cr: cairo.Context,
-        x: float,
-        y: float,
-        text: str,
-        font_desc: str,
-        rgba: tuple[float, float, float, float],
-        max_width: float | None = None,
-        center: bool = False,
-    ) -> None:
-        layout = PangoCairo.create_layout(cr)
-        layout.set_font_description(Pango.FontDescription.from_string(font_desc))
-        layout.set_text(text, -1)
-        if max_width is not None:
-            layout.set_width(int(max_width * Pango.SCALE))
-            layout.set_ellipsize(Pango.EllipsizeMode.END)
-        if center:
-            pw, ph = layout.get_pixel_size()
-            x -= pw / 2.0
-            y -= ph / 2.0
-        cr.set_source_rgba(*rgba)
-        cr.move_to(x, y)
-        PangoCairo.show_layout(cr, layout)
+        return p1, p2
 
     def _draw_node(
         self,
@@ -170,208 +223,179 @@ class PowerFlowCanvas(Gtk.DrawingArea):
         y: float,
         w: float,
         h: float,
+        icon_kind: str,
         title: str,
         value: str,
         subtitle: str,
-        border_rgb: tuple[float, float, float],
+        accent_rgb: tuple[float, float, float],
         highlight: bool,
     ) -> None:
+        x, y, w, h = round(x), round(y), round(w), round(h)
         cr.save()
-        _draw_rounded_rect(cr, x, y, w, h, 12.0)
+        _draw_rounded_rect(cr, x + 0.5, y + 0.5, w - 1, h - 1, 11.0)
         if self.prefer_dark:
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.085 if highlight else 0.045)
+            fill = (0.125, 0.157, 0.212) if highlight else (0.102, 0.125, 0.173)
         else:
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.06 if highlight else 0.03)
+            fill = (0.975, 0.985, 0.995) if highlight else (0.945, 0.958, 0.975)
+        cr.set_source_rgb(*fill)
         cr.fill_preserve()
 
-        r, g, b = border_rgb
-        cr.set_line_width(1.5 if highlight else 1.0)
-        cr.set_source_rgba(r, g, b, 0.72 if highlight else 0.24)
+        r, g, b = accent_rgb
+        cr.set_line_width(1.4 if highlight else 1.0)
+        border_a = 0.78 if highlight else (0.28 if self.prefer_dark else 0.22)
+        cr.set_source_rgba(r, g, b, border_a)
         cr.stroke()
 
-        text_primary = (0.95, 0.97, 1.0) if self.prefer_dark else (0.10, 0.13, 0.18)
-        text_muted = (0.68, 0.73, 0.81) if self.prefer_dark else (0.38, 0.43, 0.50)
+        text_primary = (0.94, 0.96, 0.99) if self.prefer_dark else (0.09, 0.12, 0.18)
+        text_muted = (0.62, 0.68, 0.78) if self.prefer_dark else (0.38, 0.44, 0.52)
         inner_w = max(40.0, w - 20.0)
 
-        self._draw_pango_text(cr, x + 10, y + 7, title, "Sans Bold 8.5", (*text_muted, 0.95), inner_w)
-        val_rgb = border_rgb if highlight else text_primary
-        self._draw_pango_text(cr, x + 10, y + 23, value, "Sans Bold 11", (*val_rgb, 1.0), inner_w)
-        self._draw_pango_text(cr, x + 10, y + 44, subtitle, "Sans 7.8", (*text_muted, 0.86), inner_w)
+        self._draw_micro_icon(cr, icon_kind, x + 10, y + 9, accent_rgb if highlight else text_muted)
+        _draw_pango(cr, x + 26, y + 7, title, "Sans Bold 8.2", (*text_muted, 0.96), inner_w - 16)
+        val_rgb = accent_rgb if highlight else text_primary
+        _draw_pango(cr, x + 10, y + 24, value, "Sans Bold 11", (*val_rgb, 1.0), inner_w)
+        _draw_pango(cr, x + 10, y + 45, subtitle, "Sans 7.8", (*text_muted, 0.88), inner_w)
         cr.restore()
 
     def _on_draw(self, _area: Gtk.DrawingArea, cr: cairo.Context, width: int, height: int) -> None:
+        # Explicit full clear + clean opaque canvas container to eliminate residual alpha artifacts
+        cr.save()
+        cr.set_operator(cairo.OPERATOR_CLEAR)
+        cr.paint()
+        cr.restore()
+
         if width < 220 or height < 100:
             return
+
+        _draw_rounded_rect(cr, 0.5, 0.5, width - 1, height - 1, 12.0)
+        if self.prefer_dark:
+            cr.set_source_rgb(0.082, 0.102, 0.141)
+        else:
+            cr.set_source_rgb(0.922, 0.941, 0.965)
+        cr.fill_preserve()
+        cr.set_line_width(1.0)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.06) if self.prefer_dark else cr.set_source_rgba(0, 0, 0, 0.07)
+        cr.stroke()
+
         st = self.status
         vcode = st.get("verdict_code", "DISCHARGING")
         bat = st.get("battery", {})
         usb = st.get("usb", {})
 
         usb_online = bool(usb.get("online"))
-        usb_w = usb.get("power_w")
+        usb_w = self.smooth_usb_w if self.smooth_usb_w is not None else usb.get("power_w")
         usb_v = usb.get("voltage_v")
         usb_type = usb.get("type") or "USB"
         bat_pct = bat.get("capacity_pct")
-        bat_ma = bat.get("current_ma")
+        bat_ma = self.smooth_bat_ma if self.smooth_bat_ma is not None else bat.get("current_ma")
         bat_temp = bat.get("temp_c")
 
         emerald = (0.204, 0.827, 0.600)
         cyan = (0.220, 0.741, 0.973)
         amber = (0.984, 0.749, 0.141)
         orange = (0.984, 0.573, 0.235)
-        slate = (0.580, 0.639, 0.722)
+        slate = (0.553, 0.620, 0.714)
         red = (0.973, 0.443, 0.443)
 
         is_bypass = vcode in ("ACTIVE", "LIMIT_ACTIVE")
         is_supp = vcode == "SUPPLEMENTING"
         is_chg = vcode in ("CHARGING", "INHIBIT_MISMATCH")
 
-        pad = 4.0
+        pad = 10.0
         node_h = 64.0
-        node_w = max(116.0, min(154.0, (width - 104.0) / 3.0))
+        node_w = max(112.0, min(148.0, (width - 116.0) / 3.0))
 
         left_x = pad
-        mid_x = (width - node_w) / 2.0
-        right_x = width - pad - node_w
+        mid_x = round((width - node_w) / 2.0)
+        right_x = round(width - pad - node_w)
 
-        top_y = 6.0
-        mid_y = (height - node_h) / 2.0
-        bot_y = height - node_h - 6.0
+        top_y = 9.0
+        mid_y = round((height - node_h) / 2.0)
+        bot_y = round(height - node_h - 9.0)
 
-        # Connections: USB -> PM8550B Buck
+        # USB -> Buck rail
         usb_flow_color = emerald if is_bypass else (orange if is_supp else (amber if is_chg else cyan))
-        self._draw_flow_line(
+        self._draw_bezier_rail(
             cr,
-            left_x + node_w,
-            mid_y + node_h / 2.0,
-            mid_x,
-            mid_y + node_h / 2.0,
+            (left_x + node_w, mid_y + node_h / 2.0),
+            (mid_x, mid_y + node_h / 2.0),
             usb_flow_color if usb_online else slate,
             active=usb_online,
         )
 
-        # PM8550B Buck -> System (top right)
-        sys_color = emerald if is_bypass else (orange if is_supp else (cyan if usb_online else self.accent_rgb))
-        self._draw_flow_line(
+        # Buck -> System rail (upper smooth curve)
+        sys_color = emerald if is_bypass else (orange if is_supp else (cyan if usb_online else emerald))
+        self._draw_bezier_rail(
             cr,
-            mid_x + node_w,
-            mid_y + node_h * 0.32,
-            right_x,
-            top_y + node_h * 0.52,
+            (mid_x + node_w, mid_y + node_h * 0.34),
+            (right_x, top_y + node_h * 0.52),
             sys_color,
             active=True,
         )
 
-        # PM8550B Buck <-> Battery (bottom right)
+        # Buck <-> Battery rail (lower smooth curve)
         bat_charging = usb_online and bat_ma is not None and bat_ma > 60.0
         bat_discharging = bat_ma is not None and bat_ma < -60.0
+        p0_bat = (mid_x + node_w, mid_y + node_h * 0.66)
+        p3_bat = (right_x, bot_y + node_h * 0.48)
         if is_bypass:
-            self._draw_flow_line(
-                cr,
-                mid_x + node_w,
-                mid_y + node_h * 0.68,
-                right_x,
-                bot_y + node_h * 0.48,
-                emerald,
-                active=False,
-                dashed=True,
-            )
-            # Draw clean "旁路隔离" badge centered inside the gap without overlapping nodes
-            bx = (mid_x + node_w + right_x) / 2.0
-            by = (mid_y + node_h * 0.68 + bot_y + node_h * 0.48) / 2.0
+            p1_b, p2_b = self._draw_bezier_rail(cr, p0_bat, p3_bat, emerald, active=False, dashed=True)
+            bx, by = _cubic_bezier(p0_bat, p1_b, p2_b, p3_bat, 0.5)
             gap = max(36.0, right_x - (mid_x + node_w))
-            bw = min(56.0, gap - 6.0)
+            bw = min(56.0, gap - 8.0)
             cr.save()
-            _draw_rounded_rect(cr, bx - bw / 2.0, by - 9.5, bw, 19.0, 9.5)
-            cr.set_source_rgba(0.06, 0.24, 0.19, 0.96)
+            _draw_rounded_rect(cr, round(bx - bw / 2.0) + 0.5, round(by - 9.5) + 0.5, round(bw), 19.0, 9.5)
+            cr.set_source_rgb(0.055, 0.200, 0.165) if self.prefer_dark else cr.set_source_rgb(0.86, 0.97, 0.93)
             cr.fill_preserve()
-            cr.set_source_rgba(*emerald, 0.95)
+            cr.set_source_rgba(*emerald, 0.92)
             cr.set_line_width(1.1)
             cr.stroke()
-            badge_lbl = "0 mA" if bw < 48.0 else "旁路隔离"
-            self._draw_pango_text(cr, bx, by, badge_lbl, "Sans Bold 7", (*emerald, 1.0), center=True)
+            badge_lbl = "0 mA" if bw < 50.0 else "旁路隔离"
+            _draw_pango(cr, bx, by, badge_lbl, "Sans Bold 7.2", (*emerald, 1.0), center=True)
             cr.restore()
         elif bat_charging:
-            self._draw_flow_line(
-                cr,
-                mid_x + node_w,
-                mid_y + node_h * 0.68,
-                right_x,
-                bot_y + node_h * 0.48,
-                amber,
-                active=True,
-                reverse=False,
-            )
+            self._draw_bezier_rail(cr, p0_bat, p3_bat, amber, active=True, reverse=False)
         elif bat_discharging:
-            self._draw_flow_line(
+            self._draw_bezier_rail(
                 cr,
-                mid_x + node_w,
-                mid_y + node_h * 0.68,
-                right_x,
-                bot_y + node_h * 0.48,
-                orange if usb_online else self.accent_rgb,
+                p0_bat,
+                p3_bat,
+                orange if usb_online else cyan,
                 active=True,
                 reverse=True,
             )
         else:
-            self._draw_flow_line(
-                cr,
-                mid_x + node_w,
-                mid_y + node_h * 0.68,
-                right_x,
-                bot_y + node_h * 0.48,
-                slate,
-                active=False,
-                dashed=True,
-            )
+            self._draw_bezier_rail(cr, p0_bat, p3_bat, slate, active=False, dashed=True)
 
-        # Draw 4 hardware nodes
+        # Nodes
         usb_val = f"{usb_w:.1f} W" if (usb_online and usb_w is not None) else ("已接入" if usb_online else "未接电源")
         usb_sub = f"{usb_type} · {usb_v:.1f}V" if (usb_online and usb_v is not None) else "USB-C PD / PPS"
         self._draw_node(
-            cr,
-            left_x,
-            mid_y,
-            node_w,
-            node_h,
-            "USB-C 输入",
-            usb_val,
-            usb_sub,
-            usb_flow_color if usb_online else slate,
-            highlight=usb_online,
+            cr, left_x, mid_y, node_w, node_h, "usb", "USB-C 输入", usb_val, usb_sub,
+            usb_flow_color if usb_online else slate, highlight=usb_online,
         )
 
         buck_val = "硬件直供" if is_bypass else ("协同供电" if is_supp else ("充电管理" if usb_online else "电池通路"))
         buck_color = emerald if is_bypass else (orange if is_supp else (red if vcode == "UNPATCHED" else cyan))
         self._draw_node(
-            cr,
-            mid_x,
-            mid_y,
-            node_w,
-            node_h,
-            "PM8550B Buck",
-            buck_val,
-            "NVDC · BATFET",
-            buck_color,
-            highlight=is_bypass or is_supp,
+            cr, mid_x, mid_y, node_w, node_h, "chip", "PM8550B", buck_val, "NVDC · BATFET",
+            buck_color, highlight=is_bypass or is_supp,
         )
 
-        sys_val = "USB 直供" if (usb_online and (is_bypass or vcode in ("FULL", "IDLE"))) else ("双源供电" if is_supp else ("外部供电" if usb_online else "电池供电"))
+        sys_val = (
+            "USB 直供"
+            if (usb_online and (is_bypass or vcode in ("FULL", "IDLE")))
+            else ("双源供电" if is_supp else ("外部供电" if usb_online else "电池供电"))
+        )
         self._draw_node(
-            cr,
-            right_x,
-            top_y,
-            node_w,
-            node_h,
-            "整机系统",
-            sys_val,
-            "VPH_PWR 主供电轨",
-            sys_color,
-            highlight=True,
+            cr, right_x, top_y, node_w, node_h, "sys", "整机系统", sys_val, "VPH_PWR 主轨",
+            sys_color, highlight=True,
         )
 
         if bat_ma is None:
             bat_val = f"{bat_pct}%" if bat_pct is not None else "n/a"
+        elif abs(bat_ma) < 1.0:
+            bat_val = "0 mA"
         else:
             sign = "+" if bat_ma > 0 else ""
             bat_val = f"{sign}{int(round(bat_ma))} mA"
@@ -382,24 +406,95 @@ class PowerFlowCanvas(Gtk.DrawingArea):
         )
         bat_color = emerald if is_bypass else (amber if bat_charging else (orange if is_supp else slate))
         self._draw_node(
-            cr,
-            right_x,
-            bot_y,
-            node_w,
-            node_h,
-            "电池组",
-            bat_val,
-            bat_sub,
-            bat_color,
-            highlight=is_bypass or bat_charging,
+            cr, right_x, bot_y, node_w, node_h, "bat", "电池组", bat_val, bat_sub,
+            bat_color, highlight=is_bypass or bat_charging,
         )
+
+
+class PowerSparkline(Gtk.DrawingArea):
+    """Compact 45-second live USB power waveform showing steady baseline vs brief CPU bursts."""
+
+    def __init__(self, prefer_dark: bool) -> None:
+        super().__init__()
+        self.prefer_dark = prefer_dark
+        self.samples: deque[float] = deque(maxlen=30)
+        self.color: tuple[float, float, float] = (0.204, 0.827, 0.600)
+        self.set_content_height(32)
+        self.set_hexpand(True)
+        self.set_draw_func(self._on_draw)
+
+    def push(self, watts: float, color: tuple[float, float, float]) -> None:
+        self.samples.append(max(0.0, watts))
+        self.color = color
+        self.queue_draw()
+
+    def clear(self) -> None:
+        self.samples.clear()
+        self.queue_draw()
+
+    def _on_draw(self, _area: Gtk.DrawingArea, cr: cairo.Context, width: int, height: int) -> None:
+        cr.save()
+        cr.set_operator(cairo.OPERATOR_CLEAR)
+        cr.paint()
+        cr.restore()
+
+        if width < 40 or height < 16 or len(self.samples) < 2:
+            return
+
+        vals = list(self.samples)
+        vmax = max(12.0, max(vals) * 1.15)
+        pad_y = 3.0
+        usable_h = height - pad_y * 2.0
+        step_x = (width - 2.0) / max(1, self.samples.maxlen - 1)
+        offset_x = width - 1.0 - step_x * (len(vals) - 1)
+
+        pts = [
+            (offset_x + i * step_x, height - pad_y - (v / vmax) * usable_h)
+            for i, v in enumerate(vals)
+        ]
+
+        r, g, b = self.color
+        # Subtle baseline guide
+        cr.set_line_width(1.0)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.06) if self.prefer_dark else cr.set_source_rgba(0, 0, 0, 0.07)
+        cr.move_to(0, round(height - pad_y) + 0.5)
+        cr.line_to(width, round(height - pad_y) + 0.5)
+        cr.stroke()
+
+        # Soft fill under curve
+        cr.new_path()
+        cr.move_to(pts[0][0], height - pad_y)
+        for px, py in pts:
+            cr.line_to(px, py)
+        cr.line_to(pts[-1][0], height - pad_y)
+        cr.close_path()
+        grad = cairo.LinearGradient(0, pad_y, 0, height - pad_y)
+        grad.add_color_stop_rgba(0.0, r, g, b, 0.24)
+        grad.add_color_stop_rgba(1.0, r, g, b, 0.02)
+        cr.set_source(grad)
+        cr.fill()
+
+        # Crisp waveform line
+        cr.new_path()
+        cr.move_to(*pts[0])
+        for px, py in pts[1:]:
+            cr.line_to(px, py)
+        cr.set_source_rgba(r, g, b, 0.92)
+        cr.set_line_width(1.6)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.stroke()
+
+        # Current sample dot
+        cr.set_source_rgba(r, g, b, 1.0)
+        cr.arc(pts[-1][0], pts[-1][1], 2.5, 0, 2 * math.pi)
+        cr.fill()
 
 
 class BypassWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application, theme: dict[str, Any]) -> None:
         super().__init__(application=app, title="旁路供电")
         self.theme = theme
-        self.set_default_size(560, 820)
+        self.set_default_size(560, 840)
         self.set_size_request(420, 620)
 
         self._syncing_ui = False
@@ -407,6 +502,13 @@ class BypassWindow(Adw.ApplicationWindow):
         self._prefs: dict[str, Any] = load_prefs()
         self._limit_debounce_id: int | None = None
         self._app_rows: list[Gtk.Widget] = []
+
+        # 3-sample (~4.5s) rolling buffers for smooth power display (reset on state change)
+        self._usb_w_buf: deque[float] = deque(maxlen=3)
+        self._usb_ma_buf: deque[float] = deque(maxlen=3)
+        self._bat_ma_buf: deque[float] = deque(maxlen=3)
+        self._bat_w_buf: deque[float] = deque(maxlen=3)
+        self._last_beh_key: tuple[str | None, bool | None] = (None, None)
 
         self._toast_overlay = Adw.ToastOverlay()
         self.set_content(self._toast_overlay)
@@ -416,7 +518,7 @@ class BypassWindow(Adw.ApplicationWindow):
 
         # Header Bar
         header = Adw.HeaderBar()
-        title_box = Adw.WindowTitle(title="旁路供电", subtitle="Xiaomi Pad 6S Pro · Hardware Bypass")
+        title_box = Adw.WindowTitle(title="旁路供电", subtitle="Xiaomi Pad 6S Pro · PM8550B 硬件直供")
         header.set_title_widget(title_box)
 
         self._doctor_btn = Gtk.Button(icon_name="dialog-information-symbolic", tooltip_text="环境与内核自检 (Doctor)")
@@ -429,19 +531,6 @@ class BypassWindow(Adw.ApplicationWindow):
 
         toolbar_view.add_top_bar(header)
 
-        # Scrollable main body
-        scrolled = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
-        clamp = Adw.Clamp(maximum_size=640, tightening_threshold=460)
-        scrolled.set_child(clamp)
-        toolbar_view.set_content(scrolled)
-
-        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        body.set_margin_top(14)
-        body.set_margin_bottom(24)
-        body.set_margin_start(16)
-        body.set_margin_end(16)
-        clamp.set_child(body)
-
         # Kernel patch warning banner (hidden when patched)
         self._unpatched_banner = Adw.Banner(
             title="未检测到旁路供电内核补丁（qcom_battmgr）",
@@ -451,21 +540,33 @@ class BypassWindow(Adw.ApplicationWindow):
         self._unpatched_banner.set_revealed(False)
         toolbar_view.add_top_bar(self._unpatched_banner)
 
+        # Scrollable main body
+        scrolled = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        clamp = Adw.Clamp(maximum_size=640, tightening_threshold=460)
+        scrolled.set_child(clamp)
+        toolbar_view.set_content(scrolled)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        body.set_margin_top(12)
+        body.set_margin_bottom(24)
+        body.set_margin_start(16)
+        body.set_margin_end(16)
+        clamp.set_child(body)
+
         # 1. Hero Live Power Flow Card
-        hero_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        hero_card.add_css_class("bypass-hero-card")
-        body.append(hero_card)
+        self._hero_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self._hero_card.add_css_class("bypass-hero-card")
+        body.append(self._hero_card)
 
         top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        hero_card.append(top_row)
+        self._hero_card.append(top_row)
 
         self._status_pill = Gtk.Label(label="正在读取硬件状态...")
         self._status_pill.add_css_class("status-pill")
         self._status_pill.set_halign(Gtk.Align.START)
         top_row.append(self._status_pill)
 
-        spacer = Gtk.Box(hexpand=True)
-        top_row.append(spacer)
+        top_row.append(Gtk.Box(hexpand=True))
 
         self._temp_pill = Gtk.Label(label="--.-°C")
         self._temp_pill.add_css_class("metric-chip-sm")
@@ -479,23 +580,40 @@ class BypassWindow(Adw.ApplicationWindow):
         self._verdict_detail.add_css_class("dim-label")
         self._verdict_detail.set_halign(Gtk.Align.START)
         self._verdict_detail.set_wrap(True)
-        hero_card.append(self._verdict_detail)
+        self._hero_card.append(self._verdict_detail)
 
-        self._flow_canvas = PowerFlowCanvas(
-            prefer_dark=bool(theme.get("prefer_dark", True)),
-            accent_hex=str(theme.get("accent_hex", "#34d399")),
-        )
-        hero_card.append(self._flow_canvas)
+        prefer_dark = bool(theme.get("prefer_dark", True))
+        self._flow_canvas = PowerFlowCanvas(prefer_dark=prefer_dark)
+        self._hero_card.append(self._flow_canvas)
 
         # Bottom 3 metric tiles
-        metrics_grid = Gtk.Grid(column_spacing=10, row_spacing=8, column_homogeneous=True)
-        hero_card.append(metrics_grid)
+        metrics_grid = Gtk.Grid(column_spacing=8, row_spacing=8, column_homogeneous=True)
+        self._hero_card.append(metrics_grid)
         self._metric_bat = self._make_metric_tile("电池电流 / 功率", "-- mA", "-- W")
-        self._metric_usb = self._make_metric_tile("USB 输入", "-- W", "未连接")
+        self._metric_usb = self._make_metric_tile("USB 输入（均值）", "-- W", "未连接")
         self._metric_cap = self._make_metric_tile("充电上限", "100%", "未限制")
         metrics_grid.attach(self._metric_bat[0], 0, 0, 1, 1)
         metrics_grid.attach(self._metric_usb[0], 1, 0, 1, 1)
         metrics_grid.attach(self._metric_cap[0], 2, 0, 1, 1)
+
+        # Compact 45s USB power sparkline strip
+        self._spark_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self._spark_box.add_css_class("spark-strip")
+        spark_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        spark_title = Gtk.Label(label="USB 输入功率趋势（45秒）", xalign=0, hexpand=True)
+        spark_title.add_css_class("dim-label")
+        spark_title.add_css_class("caption")
+        self._spark_stats = Gtk.Label(label="--")
+        self._spark_stats.add_css_class("dim-label")
+        self._spark_stats.add_css_class("caption")
+        self._spark_stats.add_css_class("tnum")
+        spark_hdr.append(spark_title)
+        spark_hdr.append(self._spark_stats)
+        self._spark_box.append(spark_hdr)
+
+        self._sparkline = PowerSparkline(prefer_dark=prefer_dark)
+        self._spark_box.append(self._sparkline)
+        self._hero_card.append(self._spark_box)
 
         # 2. Core Bypass & Charge Limit Control Group
         ctrl_group = Adw.PreferencesGroup(
@@ -511,7 +629,7 @@ class BypassWindow(Adw.ApplicationWindow):
         self._master_switch.connect("notify::active", self._on_master_switch_toggled)
         ctrl_group.add(self._master_switch)
 
-        # 3-segment mode selector inside a clean PreferencesRow
+        # 3-segment mode selector
         mode_row = Adw.PreferencesRow(activatable=False)
         mode_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         mode_box.set_margin_top(12)
@@ -549,7 +667,7 @@ class BypassWindow(Adw.ApplicationWindow):
         mode_box.append(self._mode_hint)
         ctrl_group.add(mode_row)
 
-        # Charge limit row (presets + slider)
+        # Charge limit row
         limit_row = Adw.PreferencesRow(activatable=False)
         limit_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         limit_box.set_margin_top(12)
@@ -569,7 +687,7 @@ class BypassWindow(Adw.ApplicationWindow):
 
         preset_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, homogeneous=True)
         self._preset_buttons: dict[int, Gtk.Button] = {}
-        for pct, text in ((60, "60% 长期插电"), (80, "80% 推荐"), (90, "90% 均衡"), (100, "关闭上限")):
+        for pct, text in ((60, "60% 插电"), (80, "80% 推荐"), (90, "90% 均衡"), (100, "关闭上限")):
             pbtn = Gtk.Button(label=text)
             pbtn.add_css_class("preset-chip")
             pbtn.connect("clicked", self._on_limit_preset_clicked, pct)
@@ -599,7 +717,6 @@ class BypassWindow(Adw.ApplicationWindow):
         )
         body.append(smart_group)
 
-        # Environment pills row
         env_row = Adw.PreferencesRow(activatable=False)
         self._env_box = Gtk.FlowBox(
             selection_mode=Gtk.SelectionMode.NONE,
@@ -677,14 +794,13 @@ class BypassWindow(Adw.ApplicationWindow):
         self._boot_row.add_suffix(save_boot_btn)
         boot_group.add(self._boot_row)
 
-        # Populate environment, prefs, apps, and start timers
         self._populate_environment_and_apps()
         self._load_prefs_into_ui()
         self.refresh_all()
 
-        # 1.5s telemetry refresh + smooth 30fps canvas flow while visible
+        # 1.5s telemetry refresh + low-power 10fps flow animation (only while focused)
         GLib.timeout_add(1500, self._on_periodic_refresh)
-        GLib.timeout_add(50, self._on_animation_tick)
+        GLib.timeout_add(100, self._on_animation_tick)
 
     def _make_metric_tile(self, title: str, primary: str, secondary: str) -> tuple[Gtk.Box, Gtk.Label, Gtk.Label]:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
@@ -697,6 +813,7 @@ class BypassWindow(Adw.ApplicationWindow):
         lbl_s = Gtk.Label(label=secondary, xalign=0)
         lbl_s.add_css_class("dim-label")
         lbl_s.add_css_class("caption")
+        lbl_s.set_ellipsize(Pango.EllipsizeMode.END)
         box.append(lbl_t)
         box.append(lbl_p)
         box.append(lbl_s)
@@ -715,20 +832,20 @@ class BypassWindow(Adw.ApplicationWindow):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _reset_smoothing(self) -> None:
+        self._usb_w_buf.clear()
+        self._usb_ma_buf.clear()
+        self._bat_ma_buf.clear()
+        self._bat_w_buf.clear()
+
     def _populate_environment_and_apps(self) -> None:
         while child := self._env_box.get_first_child():
             self._env_box.remove(child)
 
         env_info = detect_environments()
         badges = [
-            (
-                f"Denial 桌面" if env_info["is_denial"] else f"桌面: {env_info['desktop']}",
-                env_info["is_denial"],
-            ),
-            (
-                "Wayland 窗口感知" if env_info["wayland_available"] else "无 Wayland",
-                env_info["wayland_available"],
-            ),
+            ("Denial 桌面" if env_info["is_denial"] else f"桌面: {env_info['desktop']}", env_info["is_denial"]),
+            ("Wayland 窗口感知" if env_info["wayland_available"] else "无 Wayland", env_info["wayland_available"]),
             (
                 f"Droidloom {'运行中' if env_info['droidloom_running'] else '已安装'}"
                 if env_info["droidloom_installed"]
@@ -752,8 +869,7 @@ class BypassWindow(Adw.ApplicationWindow):
         self._app_rows.clear()
 
         selected_set = set(self._prefs.get("auto_apps", []))
-        apps = list_android_apps()
-        for app_info in apps:
+        for app_info in list_android_apps():
             row = Adw.ActionRow(
                 title=app_info.name,
                 subtitle=f"{app_info.package} · {app_info.source.upper()}",
@@ -821,16 +937,18 @@ class BypassWindow(Adw.ApplicationWindow):
             kernel_ok = bool(st.get("kernel_supported"))
             self._unpatched_banner.set_revealed(not kernel_ok)
 
+            beh = st.get("charge_behaviour") or "auto"
+            usb_online = bool(st.get("usb", {}).get("online"))
+            beh_key = (beh, usb_online)
+            if beh_key != self._last_beh_key:
+                self._reset_smoothing()
+                if not usb_online:
+                    self._sparkline.clear()
+                self._last_beh_key = beh_key
+
             vcode = st.get("verdict_code", "DISCHARGING")
             self._status_pill.set_label(f"● {st.get('verdict_label_zh', st.get('verdict', ''))}")
-            for cls in (
-                "pill-emerald",
-                "pill-cyan",
-                "pill-amber",
-                "pill-orange",
-                "pill-red",
-                "pill-slate",
-            ):
+            for cls in ("pill-emerald", "pill-cyan", "pill-amber", "pill-orange", "pill-red", "pill-slate"):
                 self._status_pill.remove_css_class(cls)
             pill_cls = {
                 "ACTIVE": "pill-emerald",
@@ -843,6 +961,16 @@ class BypassWindow(Adw.ApplicationWindow):
             }.get(vcode, "pill-slate")
             self._status_pill.add_css_class(pill_cls)
 
+            # Subtle semantic border highlight on hero card
+            for cls in ("hero-bypass", "hero-charging", "hero-warn"):
+                self._hero_card.remove_css_class(cls)
+            if vcode in ("ACTIVE", "LIMIT_ACTIVE"):
+                self._hero_card.add_css_class("hero-bypass")
+            elif vcode == "CHARGING":
+                self._hero_card.add_css_class("hero-charging")
+            elif vcode in ("SUPPLEMENTING", "INHIBIT_MISMATCH", "UNPATCHED"):
+                self._hero_card.add_css_class("hero-warn")
+
             self._verdict_detail.set_label(st.get("verdict_detail_zh", ""))
 
             bat = st.get("battery", {})
@@ -853,33 +981,66 @@ class BypassWindow(Adw.ApplicationWindow):
             temp = bat.get("temp_c")
             self._temp_pill.set_label(f"{temp:.1f}°C" if temp is not None else "--°C")
 
-            bat_ma = bat.get("current_ma")
-            bat_w = bat.get("power_w")
+            # Rolling average updates
+            bat_ma_raw = bat.get("current_ma")
+            bat_w_raw = bat.get("power_w")
             bat_v = bat.get("voltage_v")
-            if bat_ma is not None:
-                sign = "+" if bat_ma > 0 else ""
-                self._metric_bat[1].set_label(f"{sign}{int(round(bat_ma))} mA")
+            if bat_ma_raw is not None:
+                self._bat_ma_buf.append(bat_ma_raw)
+            if bat_w_raw is not None:
+                self._bat_w_buf.append(bat_w_raw)
+
+            smooth_bat_ma = sum(self._bat_ma_buf) / len(self._bat_ma_buf) if self._bat_ma_buf else None
+            smooth_bat_w = sum(self._bat_w_buf) / len(self._bat_w_buf) if self._bat_w_buf else None
+
+            if smooth_bat_ma is not None:
+                if abs(smooth_bat_ma) < 1.0:
+                    self._metric_bat[1].set_label("0 mA")
+                else:
+                    sign = "+" if smooth_bat_ma > 0 else ""
+                    self._metric_bat[1].set_label(f"{sign}{int(round(smooth_bat_ma))} mA")
             else:
                 self._metric_bat[1].set_label("n/a")
             self._metric_bat[2].set_label(
-                f"{bat_w:+.2f} W · {bat_v:.2f}V"
-                if (bat_w is not None and bat_v is not None)
+                f"{smooth_bat_w:+.2f} W · {bat_v:.2f}V"
+                if (smooth_bat_w is not None and bat_v is not None)
                 else (bat.get("status") or "n/a")
             )
 
-            if usb.get("online"):
-                uw = usb.get("power_w")
-                uv = usb.get("voltage_v")
-                ua = usb.get("current_ma")
-                self._metric_usb[1].set_label(f"{uw:.1f} W" if uw is not None else "已接通")
+            uw_raw = usb.get("power_w")
+            uv = usb.get("voltage_v")
+            ua_raw = usb.get("current_ma")
+            smooth_usb_w: float | None = None
+            if usb_online:
+                if uw_raw is not None:
+                    self._usb_w_buf.append(uw_raw)
+                if ua_raw is not None:
+                    self._usb_ma_buf.append(ua_raw)
+                smooth_usb_w = sum(self._usb_w_buf) / len(self._usb_w_buf) if self._usb_w_buf else uw_raw
+                smooth_usb_ma = sum(self._usb_ma_buf) / len(self._usb_ma_buf) if self._usb_ma_buf else ua_raw
+
+                self._metric_usb[1].set_label(f"{smooth_usb_w:.1f} W" if smooth_usb_w is not None else "已接通")
                 self._metric_usb[2].set_label(
-                    f"{usb.get('type') or 'USB'} · {uv:.1f}V / {int(round(ua))}mA"
-                    if (uv is not None and ua is not None)
+                    f"{usb.get('type') or 'USB'} · {uv:.1f}V / {int(round(smooth_usb_ma))}mA"
+                    if (uv is not None and smooth_usb_ma is not None)
                     else str(usb.get("type") or "USB")
                 )
+
+                self._spark_box.set_visible(True)
+                if uw_raw is not None:
+                    spark_rgb = (
+                        (0.204, 0.827, 0.600)
+                        if vcode in ("ACTIVE", "LIMIT_ACTIVE")
+                        else ((0.984, 0.749, 0.141) if vcode == "CHARGING" else (0.220, 0.741, 0.973))
+                    )
+                    self._sparkline.push(uw_raw, spark_rgb)
+                    peak = max(self._sparkline.samples)
+                    avg_all = sum(self._sparkline.samples) / len(self._sparkline.samples)
+                    self._spark_stats.set_label(f"均值 {avg_all:.1f}W · 瞬时 {uw_raw:.1f}W · 峰值 {peak:.1f}W")
             else:
                 self._metric_usb[1].set_label("未接入")
                 self._metric_usb[2].set_label("仅电池供电")
+                self._spark_box.set_visible(False)
 
             thr = st.get("charge_control_end_threshold")
             if thr is None or thr == 0:
@@ -893,7 +1054,6 @@ class BypassWindow(Adw.ApplicationWindow):
                 self._metric_cap[2].set_label(f"低于 {max(LIMIT_MIN - 5, thr - 5)}% 回充")
 
             # Controls state
-            beh = st.get("charge_behaviour") or "auto"
             is_bypass_on = beh in ("inhibit-charge", "inhibit-charge-awake")
             self._master_switch.set_sensitive(kernel_ok)
             self._master_switch.set_active(is_bypass_on)
@@ -926,13 +1086,11 @@ class BypassWindow(Adw.ApplicationWindow):
 
             cfg = st.get("config", {})
             if cfg.get("exists") and "error" not in cfg:
-                self._boot_row.set_subtitle(
-                    f"MODE={cfg['mode']} · LIMIT={cfg['limit']}% ({cfg['path']})"
-                )
+                self._boot_row.set_subtitle(f"MODE={cfg['mode']} · LIMIT={cfg['limit']}% ({cfg['path']})")
             else:
                 self._boot_row.set_subtitle(f"未创建配置文件，默认 MODE=auto · LIMIT=100% ({cfg.get('path')})")
 
-            self._flow_canvas.update_status(st)
+            self._flow_canvas.update_status(st, smooth_usb_w, smooth_bat_ma)
         finally:
             self._syncing_ui = False
 
@@ -947,6 +1105,7 @@ class BypassWindow(Adw.ApplicationWindow):
             if err is not None:
                 self._toast(f"切换失败：{err}")
             elif res is not None:
+                self._reset_smoothing()
                 if res != "auto":
                     save_prefs({"preferred_bypass_mode": res})
                 labels = {
@@ -970,6 +1129,7 @@ class BypassWindow(Adw.ApplicationWindow):
             if err is not None:
                 self._toast(f"设置充电上限失败：{err}")
             elif res is not None:
+                self._reset_smoothing()
                 msg = "已取消充电上限（可充至 100%）" if res == LIMIT_MAX else f"充电上限已设为 {res}%"
                 self._toast(msg)
             self.refresh_all()
@@ -1137,19 +1297,72 @@ class BypassWindow(Adw.ApplicationWindow):
 def _install_css(theme: dict[str, Any]) -> None:
     radius = int(theme.get("corner_radius", 14))
     prefer_dark = bool(theme.get("prefer_dark", True))
-    accent = str(theme.get("accent_hex", "#34d399"))
-    accent_fg = _contrast_fg_for_hex(accent)
-    card_bg = "rgba(255, 255, 255, 0.055)" if prefer_dark else "rgba(0, 0, 0, 0.035)"
-    card_border = "rgba(255, 255, 255, 0.10)" if prefer_dark else "rgba(0, 0, 0, 0.08)"
-    tile_bg = "rgba(255, 255, 255, 0.045)" if prefer_dark else "rgba(0, 0, 0, 0.03)"
-    seg_bg = "rgba(255, 255, 255, 0.06)" if prefer_dark else "rgba(0, 0, 0, 0.05)"
+
+    # Solid, crisp layered tones (avoids translucent stacking artifacts under Denial's glass shader)
+    if prefer_dark:
+        win_bg = "#131720"
+        hdr_bg = "#131720"
+        card_bg = "#1a202c"
+        tile_bg = "#202837"
+        seg_bg = "#141923"
+        border = "#2a3346"
+        muted_pill_bg = "#202837"
+        muted_pill_fg = "#94a3b8"
+        preset_bg = "#222b3b"
+        preset_hover = "#2a3548"
+        accent_bg = "#10b981"
+        accent_fg = "#041610"
+        accent_text = "#34d399"
+    else:
+        win_bg = "#f3f5f9"
+        hdr_bg = "#f3f5f9"
+        card_bg = "#ffffff"
+        tile_bg = "#f6f8fb"
+        seg_bg = "#e9eef5"
+        border = "#dce3ee"
+        muted_pill_bg = "#e9eef5"
+        muted_pill_fg = "#475569"
+        preset_bg = "#eef2f7"
+        preset_hover = "#e2e8f0"
+        accent_bg = "#059669"
+        accent_fg = "#ffffff"
+        accent_text = "#059669"
 
     css = f"""
+    :root {{
+        --accent-bg-color: {accent_bg};
+        --accent-fg-color: {accent_fg};
+        --accent-color: {accent_text};
+        --window-bg-color: {win_bg};
+        --view-bg-color: {win_bg};
+        --headerbar-bg-color: {hdr_bg};
+        --card-bg-color: {card_bg};
+    }}
+    window.background {{
+        background-color: {win_bg};
+        box-shadow: none;
+    }}
+    headerbar {{
+        background-color: {hdr_bg};
+        box-shadow: none;
+    }}
+    .tnum {{
+        font-feature-settings: "tnum";
+    }}
     .bypass-hero-card {{
         background-color: {card_bg};
-        border: 1px solid {card_border};
+        border: 1px solid {border};
         border-radius: {radius + 4}px;
-        padding: 16px;
+        padding: 15px;
+    }}
+    .hero-bypass {{
+        border-color: #1f5c4a;
+    }}
+    .hero-charging {{
+        border-color: #5c491f;
+    }}
+    .hero-warn {{
+        border-color: #6b3b1f;
     }}
     .status-pill {{
         padding: 5px 12px;
@@ -1157,12 +1370,12 @@ def _install_css(theme: dict[str, Any]) -> None:
         font-weight: 700;
         font-size: 13px;
     }}
-    .pill-emerald {{ background-color: rgba(52, 211, 153, 0.18); color: #34d399; border: 1px solid rgba(52, 211, 153, 0.45); }}
-    .pill-cyan    {{ background-color: rgba(56, 189, 248, 0.18); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.45); }}
-    .pill-amber   {{ background-color: rgba(251, 191, 36, 0.18); color: #fbbf24; border: 1px solid rgba(251, 191, 36, 0.45); }}
-    .pill-orange  {{ background-color: rgba(251, 146, 60, 0.18); color: #fb923c; border: 1px solid rgba(251, 146, 60, 0.45); }}
-    .pill-red     {{ background-color: rgba(248, 113, 113, 0.18); color: #f87171; border: 1px solid rgba(248, 113, 113, 0.45); }}
-    .pill-slate   {{ background-color: rgba(148, 163, 184, 0.16); color: #94a3b8; border: 1px solid rgba(148, 163, 184, 0.35); }}
+    .pill-emerald {{ background-color: #11352b; color: #34d399; border: 1px solid #1f6b53; }}
+    .pill-cyan    {{ background-color: #103144; color: #38bdf8; border: 1px solid #1d6285; }}
+    .pill-amber   {{ background-color: #3a2d10; color: #fbbf24; border: 1px solid #745819; }}
+    .pill-orange  {{ background-color: #3f2412; color: #fb923c; border: 1px solid #804720; }}
+    .pill-red     {{ background-color: #3e191e; color: #f87171; border: 1px solid #7f2b35; }}
+    .pill-slate   {{ background-color: #202837; color: #94a3b8; border: 1px solid #334155; }}
 
     .soc-big {{
         font-size: 24px;
@@ -1173,27 +1386,35 @@ def _install_css(theme: dict[str, Any]) -> None:
         padding: 3px 9px;
         border-radius: 999px;
         background-color: {tile_bg};
+        border: 1px solid {border};
         font-size: 12px;
         font-feature-settings: "tnum";
     }}
     .metric-tile {{
         background-color: {tile_bg};
-        border: 1px solid {card_border};
-        border-radius: {radius}px;
-        padding: 10px 12px;
+        border: 1px solid {border};
+        border-radius: {radius - 2}px;
+        padding: 9px 11px;
     }}
     .metric-val {{
         font-size: 16px;
         font-weight: 700;
         font-feature-settings: "tnum";
     }}
+    .spark-strip {{
+        background-color: {tile_bg};
+        border: 1px solid {border};
+        border-radius: {radius - 2}px;
+        padding: 8px 11px 6px 11px;
+    }}
     .mode-segment-box {{
         background-color: {seg_bg};
-        border-radius: {radius}px;
+        border: 1px solid {border};
+        border-radius: {radius - 1}px;
         padding: 4px;
     }}
     .mode-segment-btn {{
-        border-radius: {max(6, radius - 3)}px;
+        border-radius: {max(6, radius - 4)}px;
         min-height: 38px;
         font-weight: 600;
         background: transparent;
@@ -1201,7 +1422,7 @@ def _install_css(theme: dict[str, Any]) -> None:
         border: none;
     }}
     .mode-segment-btn:checked {{
-        background-color: {accent};
+        background-color: {accent_bg};
         color: {accent_fg};
     }}
     .preset-chip {{
@@ -1209,15 +1430,21 @@ def _install_css(theme: dict[str, Any]) -> None:
         min-height: 32px;
         font-size: 12px;
         font-weight: 600;
+        background-color: {preset_bg};
+        border: 1px solid {border};
+        box-shadow: none;
+    }}
+    .preset-chip:hover {{
+        background-color: {preset_hover};
     }}
     .preset-chip-active {{
-        background-color: rgba(52, 211, 153, 0.22);
+        background-color: #11352b;
         color: #34d399;
-        border: 1px solid rgba(52, 211, 153, 0.55);
+        border: 1px solid #1f6b53;
     }}
     .accent-badge {{
         font-weight: 700;
-        color: #34d399;
+        color: {accent_text};
         font-feature-settings: "tnum";
     }}
     .env-pill-active {{
@@ -1225,16 +1452,17 @@ def _install_css(theme: dict[str, Any]) -> None:
         border-radius: 999px;
         font-size: 11.5px;
         font-weight: 600;
-        background-color: rgba(52, 211, 153, 0.16);
+        background-color: #11352b;
         color: #34d399;
-        border: 1px solid rgba(52, 211, 153, 0.35);
+        border: 1px solid #1f6b53;
     }}
     .env-pill-muted {{
         padding: 4px 10px;
         border-radius: 999px;
         font-size: 11.5px;
-        background-color: {tile_bg};
-        opacity: 0.72;
+        background-color: {muted_pill_bg};
+        color: {muted_pill_fg};
+        border: 1px solid {border};
     }}
     """
     provider = Gtk.CssProvider()
