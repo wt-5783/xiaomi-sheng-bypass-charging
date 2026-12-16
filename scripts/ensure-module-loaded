@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Early-boot helper run before sysinit.target (before sddm/deniald/upowerd/
+# droidloomd/xiaomi-mipps-auth start). On Android-boot / initramfs setups where
+# boot.img bundles and loads the stock unpatched qcom_battmgr.ko.zst before
+# rootfs is mounted, safely swap in the /usr/lib/modules/<krel>/updates/
+# override once rootfs is available.
+
+BAT_DIR="/sys/class/power_supply/qcom-battmgr-bat"
+if [[ -e "${BAT_DIR}/charge_behaviour" && -e "${BAT_DIR}/device/xiaomi/recover_fixed_pd_9v" ]]; then
+  exit 0
+fi
+
+KREL="$(uname -r)"
+MOD_PATH="$(modinfo -k "$KREL" -n qcom_battmgr 2>/dev/null || true)"
+case "$MOD_PATH" in
+  */updates/xiaomi-sheng-bypass-charging/qcom_battmgr.ko*) ;;
+  *)
+    # No override installed for this running kernel release; leave stock module alone.
+    exit 0
+    ;;
+esac
+
+if [[ ! -f "$MOD_PATH" ]]; then
+  exit 0
+fi
+
+VERMAGIC="$(modinfo -F vermagic "$MOD_PATH" 2>/dev/null || true)"
+if [[ -n "$VERMAGIC" && "$VERMAGIC" != "${KREL} "* ]]; then
+  echo "xiaomi-sheng-bypass-charging: override vermagic '${VERMAGIC}' != '${KREL}'; skipping reload." >&2
+  exit 0
+fi
+
+nanosic_was_loaded=0
+if grep -q '^hid_nanosic_wn8030 ' /proc/modules 2>/dev/null; then
+  nanosic_was_loaded=1
+  if ! modprobe -r hid_nanosic_wn8030 2>/dev/null; then
+    echo "xiaomi-sheng-bypass-charging: hid_nanosic_wn8030 busy at early boot; skipping override reload." >&2
+    exit 0
+  fi
+fi
+
+if grep -q '^qcom_battmgr ' /proc/modules 2>/dev/null; then
+  if ! modprobe -r qcom_battmgr 2>/dev/null; then
+    echo "xiaomi-sheng-bypass-charging: qcom_battmgr busy at early boot; skipping override reload." >&2
+    if [[ "$nanosic_was_loaded" -eq 1 ]]; then
+      modprobe hid_nanosic_wn8030 || true
+    fi
+    exit 0
+  fi
+fi
+
+modprobe qcom_battmgr
+
+if [[ "$nanosic_was_loaded" -eq 1 ]]; then
+  modprobe hid_nanosic_wn8030 || true
+fi
+
+for _ in $(seq 1 16); do
+  if [[ -e "${BAT_DIR}/charge_behaviour" ]]; then
+    break
+  fi
+  sleep 0.25
+done
+
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm trigger --action=change --subsystem-match=power_supply --sysname-match=qcom-battmgr-bat || true
+fi
+
+echo "xiaomi-sheng-bypass-charging: loaded patched qcom_battmgr override (${MOD_PATH})."

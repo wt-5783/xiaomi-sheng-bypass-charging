@@ -1,0 +1,16 @@
+[Unit]
+Description=Load patched qcom_battmgr override after initramfs on Xiaomi Pad 6S Pro (sheng)
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service systemd-udevd.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/usr/lib/xiaomi-sheng-bypass-charging/ensure-module-loaded
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/xiaomi-sheng-bypass-charging/ensure-module-loaded
+RemainAfterExit=yes
+TimeoutStartSec=15
+
+[Install]
+WantedBy=sysinit.target

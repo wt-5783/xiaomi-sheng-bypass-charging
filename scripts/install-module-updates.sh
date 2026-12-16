@@ -11,6 +11,7 @@ MODULE_FILE=""
 KREL="$(uname -r)"
 ACTION=""
 DO_RELOAD=0
+FORCE_RELOAD=0
 
 usage() {
   cat <<EOF
@@ -19,7 +20,9 @@ Usage: pkexec/sudo $(basename "$0") --install|--uninstall [options]
 Options:
   --install           Install built qcom_battmgr.ko(.zst) into /usr/lib/modules/<krel>/updates/
   --uninstall         Remove override module and restore stock qcom_battmgr
-  --reload            Attempt live module reload without reboot (temporarily stops xiaomi-sheng-devauth)
+  --reload            Attempt live module reload without reboot (skips if stock unpatched
+                      module is active under a live desktop to avoid upstream unload race)
+  --force-reload      Force live module reload even from stock unpatched qcom_battmgr
   --module <path>     Path to qcom_battmgr.ko or qcom_battmgr.ko.zst
                       [default: ./build/qcom_battmgr.ko.zst or ./build/qcom_battmgr.ko]
   --krel <release>    Target kernel release [default: \$(uname -r)]
@@ -29,12 +32,13 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --install)   ACTION="install"; shift ;;
-    --uninstall) ACTION="uninstall"; shift ;;
-    --reload)    DO_RELOAD=1; shift ;;
-    --module)    MODULE_FILE="$2"; shift 2 ;;
-    --krel)      KREL="$2"; shift 2 ;;
-    -h|--help)   usage; exit 0 ;;
+    --install)      ACTION="install"; shift ;;
+    --uninstall)    ACTION="uninstall"; shift ;;
+    --reload)       DO_RELOAD=1; shift ;;
+    --force-reload) DO_RELOAD=1; FORCE_RELOAD=1; shift ;;
+    --module)       MODULE_FILE="$2"; shift 2 ;;
+    --krel)         KREL="$2"; shift 2 ;;
+    -h|--help)      usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
@@ -63,10 +67,30 @@ attempt_live_reload() {
     return 0
   fi
 
+  # Stock unpatched qcom_battmgr (no charge_behaviour ABI) lacks our teardown
+  # locking fix for pmic_glink_client_release(). Unloading it while Denial,
+  # UPower, or Droidloom healthd are polling power_supply sysfs can trigger an
+  # upstream kernel UAF Oops and wedge rmmod until forced reboot.
+  if [[ "$FORCE_RELOAD" -eq 0 ]] && \
+     grep -q '^qcom_battmgr ' /proc/modules 2>/dev/null && \
+     [[ ! -e /sys/class/power_supply/qcom-battmgr-bat/charge_behaviour ]] && \
+     (pgrep -x deniald >/dev/null 2>&1 || pgrep -x upowerd >/dev/null 2>&1 || pgrep -x healthd >/dev/null 2>&1); then
+    echo "WARN: Stock unpatched qcom_battmgr is currently loaded under an active desktop."
+    echo "      Skipping live unload to avoid upstream PMIC GLINK teardown race."
+    echo "      Reboot to load the override cleanly at early boot via xiaomi-sheng-bypass-charging-module.service"
+    echo "      (or pass --force-reload if all power_supply consumers are stopped)."
+    return 0
+  fi
+
   echo "==> Attempting live reload of qcom_battmgr..."
   local devauth_was_active=0
+  local upower_was_active=0
   local nanosic_was_loaded=0
 
+  if systemctl is-active --quiet upower.service 2>/dev/null; then
+    upower_was_active=1
+    systemctl stop upower.service || true
+  fi
   if systemctl is-active --quiet xiaomi-sheng-devauth.service 2>/dev/null; then
     devauth_was_active=1
     systemctl stop xiaomi-sheng-devauth.service || true
@@ -80,6 +104,9 @@ attempt_live_reload() {
       if [[ "$devauth_was_active" -eq 1 ]]; then
         systemctl start xiaomi-sheng-devauth.service || true
       fi
+      if [[ "$upower_was_active" -eq 1 ]]; then
+        systemctl start upower.service || true
+      fi
       return 1
     fi
   fi
@@ -91,6 +118,9 @@ attempt_live_reload() {
     fi
     if [[ "$devauth_was_active" -eq 1 ]]; then
       systemctl start xiaomi-sheng-devauth.service || true
+    fi
+    if [[ "$upower_was_active" -eq 1 ]]; then
+      systemctl start upower.service || true
     fi
     return 1
   fi
@@ -112,8 +142,8 @@ attempt_live_reload() {
     sleep 0.25
   done
   udevadm trigger --subsystem-match=power_supply --sysname-match=qcom-battmgr-bat || true
-  if systemctl is-active --quiet upower.service 2>/dev/null; then
-    systemctl restart upower.service || true
+  if [[ "$upower_was_active" -eq 1 ]]; then
+    systemctl start upower.service || true
   fi
   echo "OK: live-reloaded qcom_battmgr successfully without reboot!"
   return 0

@@ -3,6 +3,7 @@ set -e
 
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     if [ -d /run/systemd/system ]; then
+        systemctl disable xiaomi-sheng-bypass-charging-module.service >/dev/null 2>&1 || true
         systemctl disable xiaomi-sheng-bypass-charging.service >/dev/null 2>&1 || true
         systemctl daemon-reload >/dev/null 2>&1 || true
     fi

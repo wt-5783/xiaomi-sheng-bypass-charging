@@ -8,6 +8,7 @@ set -euo pipefail
 #   - /usr/lib/udev/rules.d/90-xiaomi-sheng-bypass-charging.rules
 #   - /usr/share/polkit-1/actions/org.xiaomi.sheng-bypass-charging.policy
 #   - /usr/lib/systemd/system/xiaomi-sheng-bypass-charging.service
+#   - /usr/lib/systemd/system/xiaomi-sheng-bypass-charging-module.service
 #   - /usr/lib/systemd/user/xiaomi-sheng-bypass-charging-tray.service
 #   - /usr/share/applications/org.xiaomi.ShengBypassCharging.desktop
 #   - /usr/share/icons/hicolor/scalable/apps/xiaomi-sheng-bypass-charging.svg
@@ -51,6 +52,7 @@ LIB_DIR="${DESTDIR}/usr/lib/xiaomi-sheng-bypass-charging/sheng_bypass_charging"
 if [[ "$ACTION" == "uninstall" ]]; then
   if [[ "$NO_SYSTEMD" -eq 0 && -d /run/systemd/system ]]; then
     systemctl disable --now xiaomi-sheng-bypass-charging.service 2>/dev/null || true
+    systemctl disable xiaomi-sheng-bypass-charging-module.service 2>/dev/null || true
   fi
   rm -rf "${DESTDIR}/usr/lib/xiaomi-sheng-bypass-charging"
   rm -f "${DESTDIR}/usr/bin/sheng-bypass-charging" \
@@ -59,6 +61,7 @@ if [[ "$ACTION" == "uninstall" ]]; then
         "${DESTDIR}/usr/lib/udev/rules.d/90-xiaomi-sheng-bypass-charging.rules" \
         "${DESTDIR}/usr/share/polkit-1/actions/org.xiaomi.sheng-bypass-charging.policy" \
         "${DESTDIR}/usr/lib/systemd/system/xiaomi-sheng-bypass-charging.service" \
+        "${DESTDIR}/usr/lib/systemd/system/xiaomi-sheng-bypass-charging-module.service" \
         "${DESTDIR}/usr/lib/systemd/user/xiaomi-sheng-bypass-charging-tray.service" \
         "${DESTDIR}/usr/share/applications/org.xiaomi.ShengBypassCharging.desktop" \
         "${DESTDIR}/usr/share/icons/hicolor/scalable/apps/xiaomi-sheng-bypass-charging.svg"
@@ -76,6 +79,8 @@ for pyfile in "${REPO_ROOT}"/src/sheng_bypass_charging/*.py; do
 done
 install -Dm755 "${REPO_ROOT}/scripts/udev-set-perms" \
   "${DESTDIR}/usr/lib/xiaomi-sheng-bypass-charging/udev-set-perms"
+install -Dm755 "${REPO_ROOT}/scripts/ensure-module-loaded" \
+  "${DESTDIR}/usr/lib/xiaomi-sheng-bypass-charging/ensure-module-loaded"
 
 install -Dm755 "${REPO_ROOT}/bin/sheng-bypass-charging" \
   "${DESTDIR}/usr/bin/sheng-bypass-charging"
@@ -90,6 +95,8 @@ install -Dm644 "${REPO_ROOT}/polkit/org.xiaomi.sheng-bypass-charging.policy" \
   "${DESTDIR}/usr/share/polkit-1/actions/org.xiaomi.sheng-bypass-charging.policy"
 install -Dm644 "${REPO_ROOT}/systemd/xiaomi-sheng-bypass-charging.service" \
   "${DESTDIR}/usr/lib/systemd/system/xiaomi-sheng-bypass-charging.service"
+install -Dm644 "${REPO_ROOT}/systemd/xiaomi-sheng-bypass-charging-module.service" \
+  "${DESTDIR}/usr/lib/systemd/system/xiaomi-sheng-bypass-charging-module.service"
 install -Dm644 "${REPO_ROOT}/systemd/xiaomi-sheng-bypass-charging-tray.service" \
   "${DESTDIR}/usr/lib/systemd/user/xiaomi-sheng-bypass-charging-tray.service"
 install -Dm644 "${REPO_ROOT}/desktop/org.xiaomi.ShengBypassCharging.desktop" \
@@ -106,6 +113,7 @@ fi
 
 if [[ "$NO_SYSTEMD" -eq 0 && -d /run/systemd/system ]]; then
   systemctl daemon-reload
+  systemctl enable xiaomi-sheng-bypass-charging-module.service
   systemctl enable xiaomi-sheng-bypass-charging.service
   udevadm control --reload-rules
   udevadm trigger --subsystem-match=power_supply --sysname-match=qcom-battmgr-bat || true
@@ -115,7 +123,7 @@ if [[ "$NO_SYSTEMD" -eq 0 && -d /run/systemd/system ]]; then
   if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database -q /usr/share/applications 2>/dev/null || true
   fi
-  echo "Enabled xiaomi-sheng-bypass-charging.service and reloaded udev/desktop caches."
+  echo "Enabled xiaomi-sheng-bypass-charging services and reloaded udev/desktop caches."
 fi
 
 echo "Installed xiaomi-sheng-bypass-charging userspace tools (CLI + GUI + Denial Tray)."

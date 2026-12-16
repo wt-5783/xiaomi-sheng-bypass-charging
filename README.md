@@ -73,13 +73,15 @@ xiaomi-sheng-bypass-charging/
 ├── udev/
 │   └── 90-xiaomi-sheng-bypass-charging.rules # 允许 wheel/sudo/plugdev 用户免 sudo 切换
 ├── systemd/
-│   ├── xiaomi-sheng-bypass-charging.service       # 开机自动应用系统默认策略
-│   └── xiaomi-sheng-bypass-charging-tray.service  # 用户级顶栏托盘与自动旁路守护
+│   ├── xiaomi-sheng-bypass-charging-module.service # 开机早期自动从 updates/ 替换 initramfs 原版 qcom_battmgr
+│   ├── xiaomi-sheng-bypass-charging.service        # 开机自动应用系统默认策略
+│   └── xiaomi-sheng-bypass-charging-tray.service   # 用户级顶栏托盘与自动旁路守护
 ├── scripts/
-│   ├── build-module.sh                       # 单模块编译 qcom_battmgr.ko（不污染内核源码）
-│   ├── install-module-updates.sh             # 安装/卸载到 updates/ 并支持 --reload 热重载
-│   ├── install-local.sh                      # 安装/卸载 CLI、GUI、托盘、Polkit、udev 与桌面入口
-│   └── udev-set-perms                        # udev 权限辅助脚本（wheel/sudo/plugdev 免 sudo 控制）
+│   ├── build-module.sh                             # 单模块编译 qcom_battmgr.ko（不污染内核源码）
+│   ├── ensure-module-loaded                        # 早期启动自动替换 initramfs 原版模块辅助脚本
+│   ├── install-module-updates.sh                   # 安装/卸载到 updates/ 并支持安全热重载
+│   ├── install-local.sh                            # 安装/卸载 CLI、GUI、托盘、Polkit、udev 与桌面入口
+│   └── udev-set-perms                              # udev 权限辅助脚本（wheel/sudo/plugdev 免 sudo 控制）
 ├── packaging/
 │   ├── deb/                                  # Debian / debian-sheng 打包脚本（兼容 archlinux-sheng deb2pkg.sh）
 │   └── arch/PKGBUILD                         # Arch Linux ARM 原生 PKGBUILD
@@ -105,10 +107,10 @@ xiaomi-sheng-bypass-charging/
 ### 步骤 B：通过 `pkexec`（或 `sudo`）安装并热重载生效
 
 ```bash
-# 安装内核模块覆盖并尝试无重启热重载（自动安全暂停/恢复 xiaomi-sheng-devauth 与键盘驱动）
-pkexec ./scripts/install-module-updates.sh --install --reload
+# 安装内核模块覆盖（若 initramfs 打包了原版 qcom_battmgr，安装后重启即由早期启动服务安全替换）
+pkexec ./scripts/install-module-updates.sh --install
 
-# 安装 CLI、GTK4 控制中心、Denial 顶栏托盘、Polkit 规则、udev 规则与 systemd 服务
+# 安装 CLI、GTK4 控制中心、Denial 顶栏托盘、早期模块加载服务、Polkit 规则、udev 规则与 systemd 服务
 pkexec ./scripts/install-local.sh --install
 
 # 开启 Denial 顶栏托盘与 Waydroid/Droidloom 自动旁路守护（开机自启）
