@@ -10,14 +10,16 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODULE_FILE=""
 KREL="$(uname -r)"
 ACTION=""
+DO_RELOAD=0
 
 usage() {
   cat <<EOF
-Usage: sudo $(basename "$0") --install|--uninstall [options]
+Usage: pkexec/sudo $(basename "$0") --install|--uninstall [options]
 
 Options:
   --install           Install built qcom_battmgr.ko(.zst) into /usr/lib/modules/<krel>/updates/
   --uninstall         Remove override module and restore stock qcom_battmgr
+  --reload            Attempt live module reload without reboot (temporarily stops xiaomi-sheng-devauth)
   --module <path>     Path to qcom_battmgr.ko or qcom_battmgr.ko.zst
                       [default: ./build/qcom_battmgr.ko.zst or ./build/qcom_battmgr.ko]
   --krel <release>    Target kernel release [default: \$(uname -r)]
@@ -29,6 +31,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --install)   ACTION="install"; shift ;;
     --uninstall) ACTION="uninstall"; shift ;;
+    --reload)    DO_RELOAD=1; shift ;;
     --module)    MODULE_FILE="$2"; shift 2 ;;
     --krel)      KREL="$2"; shift 2 ;;
     -h|--help)   usage; exit 0 ;;
@@ -42,7 +45,7 @@ if [[ -z "$ACTION" ]]; then
 fi
 
 if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
-  echo "Error: please run as root (e.g. sudo $0 --${ACTION})." >&2
+  echo "Error: please run as root (e.g. pkexec $0 --${ACTION})." >&2
   exit 1
 fi
 
@@ -54,12 +57,78 @@ fi
 
 UPDATES_DIR="${MOD_BASE}/updates/xiaomi-sheng-bypass-charging"
 
+attempt_live_reload() {
+  if [[ "$KREL" != "$(uname -r)" ]]; then
+    echo "Skipping live reload: target kernel ($KREL) != running kernel ($(uname -r))."
+    return 0
+  fi
+
+  echo "==> Attempting live reload of qcom_battmgr..."
+  local devauth_was_active=0
+  local nanosic_was_loaded=0
+
+  if systemctl is-active --quiet xiaomi-sheng-devauth.service 2>/dev/null; then
+    devauth_was_active=1
+    systemctl stop xiaomi-sheng-devauth.service || true
+    sleep 0.3
+  fi
+
+  if lsmod | awk '{print $1}' | grep -Fx hid_nanosic_wn8030 >/dev/null; then
+    nanosic_was_loaded=1
+    if ! modprobe -r hid_nanosic_wn8030 2>/dev/null; then
+      echo "WARN: hid_nanosic_wn8030 is still busy; live reload deferred until reboot."
+      if [[ "$devauth_was_active" -eq 1 ]]; then
+        systemctl start xiaomi-sheng-devauth.service || true
+      fi
+      return 1
+    fi
+  fi
+
+  if ! modprobe -r qcom_battmgr 2>/dev/null; then
+    echo "WARN: qcom_battmgr is still busy; live reload deferred until reboot."
+    if [[ "$nanosic_was_loaded" -eq 1 ]]; then
+      modprobe hid_nanosic_wn8030 || true
+    fi
+    if [[ "$devauth_was_active" -eq 1 ]]; then
+      systemctl start xiaomi-sheng-devauth.service || true
+    fi
+    return 1
+  fi
+
+  modprobe qcom_battmgr
+  if [[ "$nanosic_was_loaded" -eq 1 ]]; then
+    modprobe hid_nanosic_wn8030 || true
+  fi
+  if [[ "$devauth_was_active" -eq 1 ]]; then
+    sleep 0.4
+    systemctl start xiaomi-sheng-devauth.service || true
+  fi
+
+  # Wait briefly for PMIC GLINK PDR and trigger udev + UPower re-probe
+  for _ in $(seq 1 20); do
+    if [[ -e /sys/class/power_supply/qcom-battmgr-bat/capacity ]]; then
+      break
+    fi
+    sleep 0.25
+  done
+  udevadm trigger --subsystem-match=power_supply --sysname-match=qcom-battmgr-bat || true
+  if systemctl is-active --quiet upower.service 2>/dev/null; then
+    systemctl restart upower.service || true
+  fi
+  echo "OK: live-reloaded qcom_battmgr successfully without reboot!"
+  return 0
+}
+
 if [[ "$ACTION" == "uninstall" ]]; then
   rm -f "${UPDATES_DIR}/qcom_battmgr.ko" "${UPDATES_DIR}/qcom_battmgr.ko.zst"
   rmdir --ignore-fail-on-non-empty "$UPDATES_DIR" 2>/dev/null || true
   depmod -a "$KREL"
   echo "Removed qcom_battmgr override for ${KREL} and ran depmod -a."
-  echo "Reboot (or reload qcom_battmgr) to return to the stock module."
+  if [[ "$DO_RELOAD" -eq 1 ]]; then
+    attempt_live_reload || echo "Reboot to return to the stock module."
+  else
+    echo "Reboot (or pass --reload) to return to the stock module."
+  fi
   exit 0
 fi
 
@@ -97,8 +166,11 @@ depmod -a "$KREL"
 RESOLVED="$(modinfo -k "$KREL" -n qcom_battmgr 2>/dev/null || true)"
 echo "Installed override: ${UPDATES_DIR}/${BASENAME}"
 echo "modinfo resolves qcom_battmgr -> ${RESOLVED}"
-echo
-echo "Next step: reboot (recommended) or live-reload if no dependent module blocks unload:"
-echo "  sudo systemctl reboot"
-echo "  # Or live reload (note: hid_nanosic_wn8030 uses qcom_battmgr_set_keyboard_plugin):"
-echo "  # sudo modprobe -r hid_nanosic_wn8030 qcom_battmgr && sudo modprobe qcom_battmgr hid_nanosic_wn8030"
+
+if [[ "$DO_RELOAD" -eq 1 ]]; then
+  attempt_live_reload || echo "Note: live reload could not unload busy module; reboot to activate."
+else
+  echo
+  echo "Next step: run with --reload for live reload, or reboot:"
+  echo "  sudo systemctl reboot"
+fi

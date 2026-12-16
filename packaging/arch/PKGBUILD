@@ -1,12 +1,20 @@
 # Maintainer: wt-5783 <wt-5783@users.noreply.github.com>
 pkgname=xiaomi-sheng-bypass-charging
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc="Hardware bypass charging and charge-limit tools for Xiaomi Pad 6S Pro 12.4 (sheng)"
+pkgdesc="Hardware bypass charging GUI, Denial tray, Waydroid/Droidloom auto-bypass & CLI for Xiaomi Pad 6S Pro 12.4 (sheng)"
 arch=('any')
 url="https://github.com/wt-5783/xiaomi-sheng-bypass-charging"
 license=('GPL-2.0-only')
 depends=('python' 'systemd')
+optdepends=(
+  'python-gobject: GTK4/Libadwaita GUI and Denial top-bar tray daemon'
+  'gtk4: graphical control center'
+  'libadwaita: graphical control center'
+  'python-cairo: animated power flow visualization and dynamic tray icon'
+  'libnotify: desktop notifications on automatic bypass switches'
+  'polkit: graphical pkexec authorization for saving boot defaults'
+)
 backup=('etc/xiaomi-sheng-bypass-charging.conf')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('SKIP')
@@ -14,12 +22,7 @@ sha256sums=('SKIP')
 package() {
   cd "${srcdir}/${pkgname}-${pkgver}"
 
-  install -Dm755 bin/sheng-bypass-charging "${pkgdir}/usr/bin/sheng-bypass-charging"
-  install -Dm644 config/xiaomi-sheng-bypass-charging.conf "${pkgdir}/etc/xiaomi-sheng-bypass-charging.conf"
-  install -Dm644 udev/90-xiaomi-sheng-bypass-charging.rules \
-    "${pkgdir}/usr/lib/udev/rules.d/90-xiaomi-sheng-bypass-charging.rules"
-  install -Dm644 systemd/xiaomi-sheng-bypass-charging.service \
-    "${pkgdir}/usr/lib/systemd/system/xiaomi-sheng-bypass-charging.service"
+  ./scripts/install-local.sh --install --destdir "${pkgdir}" --no-systemd
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
 }

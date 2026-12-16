@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>xiaomi-sheng-bypass-charging</vendor>
+  <vendor_url>https://github.com/wt-5783/xiaomi-sheng-bypass-charging</vendor_url>
+  <icon_name>xiaomi-sheng-bypass-charging</icon_name>
+
+  <action id="org.xiaomi.sheng-bypass-charging.pkexec">
+    <description>Manage Xiaomi Pad 6S Pro bypass charging settings</description>
+    <description xml:lang="zh_CN">管理小米平板 6S Pro 旁路供电系统配置</description>
+    <message>Authentication is required to update Xiaomi Pad 6S Pro bypass charging settings</message>
+    <message xml:lang="zh_CN">需要管理员授权以修改小米平板 6S Pro 旁路供电与开机默认策略</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/sheng-bypass-charging</annotate>
+  </action>
+</policyconfig>

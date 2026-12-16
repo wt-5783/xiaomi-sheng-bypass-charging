@@ -1,4 +1,4 @@
-From: wt-5783 <wt-5783@users.noreply.github.com>
+From: wt-5783 <198367017+wt-5783@users.noreply.github.com>
 Subject: [PATCH] power: supply: qcom_battmgr: add Xiaomi SM8550 bypass charging and charge threshold
 
 Xiaomi SM8550 ADSP charger firmware (e.g. Xiaomi Pad 6S Pro 12.4 / sheng,
@@ -24,6 +24,10 @@ XIAOMI_BATTMGR_SM8550:
   - Expose `charge_control_end_threshold` (20..100, defaulting to 100
     so UPower detects threshold support cleanly) and omit the
     unsupported `charge_control_start_threshold`.
+  - Report POWER_SUPPLY_STATUS_NOT_CHARGING while bypass charging (0xdb)
+    or SOC-limit bypass (0x70 at/above target SOC) inhibits battery
+    charging, matching standard desktop/UPower/Android expectations even
+    when ADSP continues reporting Charging.
   - Keep 0xdb and 0x70 mutually exclusive (they share ADSP
     SmartchgVoterClient and PM8550B 0x2646), handle ADSP's cached-value
     short-circuit on USB replug via 0 -> 1 re-apply, restore state on
@@ -33,7 +37,7 @@ XIAOMI_BATTMGR_SM8550:
 
 ---
 diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
-index 9d2369d..76428d1 100644
+index 9d2369d..74e7e44 100644
 --- a/drivers/power/supply/qcom_battmgr.c
 +++ b/drivers/power/supply/qcom_battmgr.c
 @@ -12,6 +12,7 @@
@@ -144,7 +148,7 @@ index 9d2369d..76428d1 100644
 +								   NULL);
 +			if (ret < 0)
 +				return ret;
-+			battmgr->xiaomi_smart_chg_active = false;
++			WRITE_ONCE(battmgr->xiaomi_smart_chg_active, false);
 +			battmgr->xiaomi_smart_chg_val = 0;
 +		}
 +
@@ -161,7 +165,7 @@ index 9d2369d..76428d1 100644
 +								   0, NULL);
 +			if (ret < 0)
 +				return ret;
-+			battmgr->xiaomi_suspend_battery_active = false;
++			WRITE_ONCE(battmgr->xiaomi_suspend_battery_active, false);
 +		}
 +
 +		if (!battmgr->xiaomi_suspend_battery_active || force_reapply) {
@@ -171,7 +175,7 @@ index 9d2369d..76428d1 100644
 +								   1, NULL);
 +			if (ret < 0)
 +				return ret;
-+			battmgr->xiaomi_suspend_battery_active = true;
++			WRITE_ONCE(battmgr->xiaomi_suspend_battery_active, true);
 +		}
 +		return 0;
 +	}
@@ -183,7 +187,7 @@ index 9d2369d..76428d1 100644
 +							   0, NULL);
 +		if (ret < 0)
 +			return ret;
-+		battmgr->xiaomi_suspend_battery_active = false;
++		WRITE_ONCE(battmgr->xiaomi_suspend_battery_active, false);
 +	}
 +
 +	if (want_smart_chg) {
@@ -196,7 +200,7 @@ index 9d2369d..76428d1 100644
 +								   NULL);
 +			if (ret < 0)
 +				return ret;
-+			battmgr->xiaomi_smart_chg_active = false;
++			WRITE_ONCE(battmgr->xiaomi_smart_chg_active, false);
 +			battmgr->xiaomi_smart_chg_val = 0;
 +		}
 +
@@ -207,7 +211,7 @@ index 9d2369d..76428d1 100644
 +								   smart_val, NULL);
 +			if (ret < 0)
 +				return ret;
-+			battmgr->xiaomi_smart_chg_active = true;
++			WRITE_ONCE(battmgr->xiaomi_smart_chg_active, true);
 +			battmgr->xiaomi_smart_chg_val = smart_val;
 +		}
 +	} else if (battmgr->xiaomi_smart_chg_active) {
@@ -218,7 +222,7 @@ index 9d2369d..76428d1 100644
 +							   NULL);
 +		if (ret < 0)
 +			return ret;
-+		battmgr->xiaomi_smart_chg_active = false;
++		WRITE_ONCE(battmgr->xiaomi_smart_chg_active, false);
 +		battmgr->xiaomi_smart_chg_val = 0;
 +	}
 +
@@ -331,7 +335,20 @@ index 9d2369d..76428d1 100644
  	if (psp >= ARRAY_SIZE(sm8350_bat_prop_map))
  		return -EINVAL;
  
-@@ -969,11 +1221,14 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+@@ -870,6 +1122,12 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
+ 		val->intval = battmgr->status.status;
++		if (battmgr->variant == XIAOMI_BATTMGR_SM8550 &&
++		    val->intval == POWER_SUPPLY_STATUS_CHARGING &&
++		    (READ_ONCE(battmgr->xiaomi_suspend_battery_active) ||
++		     (READ_ONCE(battmgr->xiaomi_smart_chg_active) &&
++		      battmgr->status.percent >= READ_ONCE(battmgr->info.charge_ctrl_end))))
++			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+ 		break;
+ 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
+ 		val->intval = battmgr->info.charge_type;
+@@ -969,11 +1227,14 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
  	case POWER_SUPPLY_PROP_TIME_TO_FULL_AVG:
  		val->intval = battmgr->status.charge_time;
  		break;
@@ -347,7 +364,7 @@ index 9d2369d..76428d1 100644
  		break;
  	case POWER_SUPPLY_PROP_MANUFACTURE_YEAR:
  		val->intval = battmgr->info.year;
-@@ -1098,10 +1353,84 @@ static int qcom_battmgr_charge_control_thresholds_init(struct qcom_battmgr *batt
+@@ -1098,10 +1359,84 @@ static int qcom_battmgr_charge_control_thresholds_init(struct qcom_battmgr *batt
  	return 0;
  }
  
@@ -432,7 +449,7 @@ index 9d2369d..76428d1 100644
  	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
  	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
  		return 1;
-@@ -1118,13 +1447,21 @@ static int qcom_battmgr_bat_set_property(struct power_supply *psy,
+@@ -1118,13 +1453,21 @@ static int qcom_battmgr_bat_set_property(struct power_supply *psy,
  {
  	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
  
@@ -455,7 +472,7 @@ index 9d2369d..76428d1 100644
  		return qcom_battmgr_set_charge_end_threshold(battmgr, pval->intval);
  	default:
  		return -EINVAL;
-@@ -1702,6 +2039,45 @@ static const struct power_supply_desc sm8550_bat_psy_desc = {
+@@ -1702,6 +2045,45 @@ static const struct power_supply_desc sm8550_bat_psy_desc = {
  	.property_is_writeable = qcom_battmgr_bat_is_writeable,
  };
  
@@ -501,7 +518,7 @@ index 9d2369d..76428d1 100644
  static int qcom_battmgr_ac_get_property(struct power_supply *psy,
  					enum power_supply_property psp,
  					union power_supply_propval *val)
-@@ -1984,6 +2360,12 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
+@@ -1984,6 +2366,12 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
  		break;
  	case NOTIF_USB_PROPERTY:
  		power_supply_changed(battmgr->usb_psy);
@@ -514,7 +531,7 @@ index 9d2369d..76428d1 100644
  		break;
  	case NOTIF_WLS_PROPERTY:
  		power_supply_changed(battmgr->wls_psy);
-@@ -2357,6 +2739,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+@@ -2357,6 +2745,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
  		switch (property) {
  		case USB_ONLINE:
  			battmgr->usb.online = le32_to_cpu(resp->intval.value);
@@ -523,14 +540,14 @@ index 9d2369d..76428d1 100644
  			break;
  		case USB_VOLT_NOW:
  			battmgr->usb.voltage_now = le32_to_cpu(resp->intval.value);
-@@ -2498,6 +2882,19 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
+@@ -2498,6 +2888,19 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
  		battmgr->xiaomi_keyboard_retries = 0;
  		mutex_unlock(&xiaomi_battmgr_lock);
  		qcom_battmgr_sync_keyboard_plugin(battmgr);
 +
 +		mutex_lock(&battmgr->xiaomi_charge_lock);
-+		battmgr->xiaomi_suspend_battery_active = false;
-+		battmgr->xiaomi_smart_chg_active = false;
++		WRITE_ONCE(battmgr->xiaomi_suspend_battery_active, false);
++		WRITE_ONCE(battmgr->xiaomi_smart_chg_active, false);
 +		battmgr->xiaomi_smart_chg_val = 0;
 +		if (battmgr->xiaomi_charge_behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO ||
 +		    battmgr->info.charge_ctrl_end < XM_CHARGE_CTRL_END_MAX) {
@@ -543,7 +560,7 @@ index 9d2369d..76428d1 100644
  	}
  }
  
-@@ -2511,6 +2908,7 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
+@@ -2511,6 +2914,7 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
  	} else {
  		WRITE_ONCE(battmgr->service_up, false);
  		cancel_delayed_work(&battmgr->xiaomi_keyboard_work);
@@ -551,7 +568,7 @@ index 9d2369d..76428d1 100644
  	}
  }
  
-@@ -2569,6 +2967,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+@@ -2569,6 +2973,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
  	 */
  
  	mutex_init(&battmgr->lock);
@@ -559,7 +576,7 @@ index 9d2369d..76428d1 100644
  	init_completion(&battmgr->ack);
  
  	match = of_match_device(qcom_battmgr_of_variants, dev->parent);
-@@ -2577,16 +2976,26 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+@@ -2577,16 +2982,26 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
  	else
  		battmgr->variant = QCOM_BATTMGR_SM8350;
  
@@ -590,7 +607,7 @@ index 9d2369d..76428d1 100644
  	ret = devm_work_autocancel(dev, &battmgr->enable_work,
  				   qcom_battmgr_enable_worker);
  	if (ret)
-@@ -2634,8 +3043,9 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+@@ -2634,8 +3049,9 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
  			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
  					     "failed to register wireless charing power supply\n");
  	} else {
@@ -602,7 +619,7 @@ index 9d2369d..76428d1 100644
  			psy_desc = &sm8550_bat_psy_desc;
  		else
  			psy_desc = &sm8350_bat_psy_desc;
-@@ -2677,9 +3087,74 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+@@ -2677,9 +3093,74 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
  
  	pmic_glink_client_register(battmgr->client);
  
@@ -677,7 +694,7 @@ index 9d2369d..76428d1 100644
  static const struct auxiliary_device_id qcom_battmgr_id_table[] = {
  	{ .name = "pmic_glink.power-supply", },
  	{},
-@@ -2689,7 +3164,11 @@ MODULE_DEVICE_TABLE(auxiliary, qcom_battmgr_id_table);
+@@ -2689,7 +3170,11 @@ MODULE_DEVICE_TABLE(auxiliary, qcom_battmgr_id_table);
  static struct auxiliary_driver qcom_battmgr_driver = {
  	.name = "pmic_glink_power_supply",
  	.probe = qcom_battmgr_probe,

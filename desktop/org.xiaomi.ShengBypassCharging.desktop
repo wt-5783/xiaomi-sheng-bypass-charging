@@ -1,0 +1,32 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Bypass Charging
+Name[zh_CN]=旁路供电
+GenericName=Hardware Bypass Charging Control
+GenericName[zh_CN]=硬件旁路供电控制中心
+Comment=Control PM8550B hardware bypass charging, charge limit, and Waydroid/Droidloom auto-bypass on Xiaomi Pad 6S Pro (sheng)
+Comment[zh_CN]=小米平板 6S Pro 硬件旁路供电、电量上限保护与 Waydroid/Droidloom 自动联动
+Exec=/usr/bin/sheng-bypass-charging-gui
+Icon=xiaomi-sheng-bypass-charging
+Terminal=false
+Categories=System;Settings;HardwareSettings;Utility;
+Keywords=battery;bypass;charging;power;sheng;xiaomi;waydroid;droidloom;denial;旁路;供电;充电;
+StartupNotify=true
+StartupWMClass=org.xiaomi.ShengBypassCharging
+Actions=EnableBypass;DisableBypass;Limit80;
+
+[Desktop Action EnableBypass]
+Name=Enable Hardware Bypass
+Name[zh_CN]=开启硬件旁路供电
+Exec=/usr/bin/sheng-bypass-charging on --pkexec
+
+[Desktop Action DisableBypass]
+Name=Return to Normal Charging
+Name[zh_CN]=恢复正常充电
+Exec=/usr/bin/sheng-bypass-charging off --pkexec
+
+[Desktop Action Limit80]
+Name=Set 80% Charge Limit
+Name[zh_CN]=设置 80% 充电上限
+Exec=/usr/bin/sheng-bypass-charging limit 80 --pkexec

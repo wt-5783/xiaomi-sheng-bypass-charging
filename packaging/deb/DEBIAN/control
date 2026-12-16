@@ -1,14 +1,15 @@
 Package: xiaomi-sheng-bypass-charging
-Version: 0.1.0-1
+Version: 0.2.0-1
 Section: utils
 Priority: optional
 Architecture: all
 Maintainer: wt-5783 <wt-5783@users.noreply.github.com>
 Depends: python3, systemd, udev
+Recommends: python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, python3-cairo, libnotify-bin, polkitd
 Homepage: https://github.com/wt-5783/xiaomi-sheng-bypass-charging
-Description: Hardware bypass charging and charge-limit tools for Xiaomi Pad 6S Pro (sheng)
- Provides the `sheng-bypass-charging` CLI, passwordless udev rule for local wheel/sudo/plugdev
- users, default boot configuration, and systemd unit to control hardware bypass
- charging (`charge_behaviour`) and SOC charge limiting (`charge_control_end_threshold`)
- on Xiaomi Pad 6S Pro 12.4 (sheng) running mainline Linux with the patched
- `qcom_battmgr` driver.
+Description: Hardware bypass charging GUI, Denial tray, Waydroid/Droidloom watcher & CLI for Xiaomi Pad 6S Pro (sheng)
+ Provides the `sheng-bypass-charging` CLI, Denial-native GTK4/Libadwaita control
+ center (`sheng-bypass-charging-gui`), StatusNotifier top-bar tray with real-time
+ Wayland/Waydroid/Droidloom auto-bypass (`sheng-bypass-charging-tray`), Polkit
+ action, passwordless udev rule for wheel/sudo/plugdev users, default boot config,
+ and systemd units for Xiaomi Pad 6S Pro 12.4 (sheng) running mainline Linux.

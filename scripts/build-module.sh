@@ -2,7 +2,9 @@
 set -euo pipefail
 
 # Build ONLY the patched qcom_battmgr.ko out-of-tree against an existing
-# sm8550-mainline kernel build directory without modifying the kernel source tree.
+# sm8550-mainline kernel build directory OR automatically prepare headers in a
+# temporary directory from --ksrc + /proc/config.gz (no full kernel rebuild,
+# zero changes to --ksrc).
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PATCH_FILE="${REPO_ROOT}/kernel/0001-power-supply-qcom_battmgr-xiaomi-sm8550-bypass-charging-and-threshold.patch"
@@ -10,34 +12,37 @@ OUT_DIR="${REPO_ROOT}/build"
 
 KSRC=""
 KOUT=""
+KCONFIG=""
 ARCH_VAL="${ARCH:-arm64}"
 LLVM_VAL="${LLVM:-auto}"
 JOBS="${JOBS:-$(nproc)}"
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") --ksrc <kernel-src> --kout <kernel-build-out> [options]
+Usage: $(basename "$0") --ksrc <kernel-src> [--kout <kernel-build-out>] [--config <path>] [options]
 
-Build a standalone patched qcom_battmgr.ko matching the exact vermagic of an
-existing kernel build (no full kernel rebuild, no changes to --ksrc).
+Build a standalone patched qcom_battmgr.ko matching the exact vermagic of the
+target kernel (no full kernel rebuild, no changes to --ksrc).
 
 Options:
-  --ksrc <dir>    Path to sm8550-mainline kernel source (must contain drivers/power/supply/qcom_battmgr.c)
-  --kout <dir>    Path to kernel build output directory (containing .config, Module.symvers, include/config/kernel.release).
-                  Defaults to --ksrc if built in-tree, or /lib/modules/\$(uname -r)/build if present.
-  --out <dir>     Output directory for built qcom_battmgr.ko(.zst) [default: ./build]
+  --ksrc <dir>       Path to sm8550-mainline kernel source (must contain drivers/power/supply/qcom_battmgr.c)
+  --kout <dir>       Optional path to existing kernel build output (containing .config and Module.symvers).
+                     If omitted, prepares a lightweight temporary build tree from --ksrc + --config (/proc/config.gz).
+  --config <file>    Kernel .config (or .gz) used when --kout is omitted [default: /proc/config.gz]
+  --out <dir>        Output directory for built qcom_battmgr.ko(.zst) [default: ./build]
   --llvm <0|1|auto>  Use LLVM=1 toolchain [default: auto-detected from .config]
-  -j, --jobs <N>  Parallel make jobs [default: nproc]
-  -h, --help      Show this help
+  -j, --jobs <N>     Parallel make jobs [default: nproc]
+  -h, --help         Show this help
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --ksrc) KSRC="$2"; shift 2 ;;
-    --kout) KOUT="$2"; shift 2 ;;
-    --out)  OUT_DIR="$2"; shift 2 ;;
-    --llvm) LLVM_VAL="$2"; shift 2 ;;
+    --ksrc)   KSRC="$2"; shift 2 ;;
+    --kout)   KOUT="$2"; shift 2 ;;
+    --config) KCONFIG="$2"; shift 2 ;;
+    --out)    OUT_DIR="$2"; shift 2 ;;
+    --llvm)   LLVM_VAL="$2"; shift 2 ;;
     -j|--jobs) JOBS="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -53,19 +58,7 @@ if [[ -z "$KSRC" ]]; then
   fi
 fi
 
-if [[ -z "$KOUT" ]]; then
-  if [[ -f "${KSRC}/Module.symvers" ]]; then
-    KOUT="$KSRC"
-  elif [[ -f "/lib/modules/$(uname -r)/build/Module.symvers" ]]; then
-    KOUT="/lib/modules/$(uname -r)/build"
-  else
-    echo "Error: --kout is required (path to kernel build output containing Module.symvers)." >&2
-    exit 1
-  fi
-fi
-
 KSRC="$(cd "$KSRC" && pwd)"
-KOUT="$(cd "$KOUT" && pwd)"
 
 ORIG_C="${KSRC}/drivers/power/supply/qcom_battmgr.c"
 if [[ ! -f "$ORIG_C" ]]; then
@@ -76,8 +69,62 @@ if [[ ! -f "$PATCH_FILE" ]]; then
   echo "Error: patch file not found: $PATCH_FILE" >&2
   exit 1
 fi
-if [[ ! -f "${KOUT}/Module.symvers" || ! -f "${KOUT}/.config" ]]; then
-  echo "Error: --kout ($KOUT) must contain .config and Module.symvers." >&2
+
+TMPDIR="$(mktemp -d)"
+cleanup() { rm -rf "$TMPDIR"; }
+trap cleanup EXIT
+
+MODPOST_EXTRA=()
+
+if [[ -z "$KOUT" ]]; then
+  if [[ -f "${KSRC}/Module.symvers" && -f "${KSRC}/.config" ]]; then
+    KOUT="$KSRC"
+  elif [[ -f "/lib/modules/$(uname -r)/build/Module.symvers" && -f "/lib/modules/$(uname -r)/build/.config" ]]; then
+    KOUT="/lib/modules/$(uname -r)/build"
+  else
+    # Prepare minimal out-of-tree Kbuild metadata from --ksrc + /proc/config.gz
+    KOUT="${TMPDIR}/kout"
+    mkdir -p "$KOUT"
+    if [[ -z "$KCONFIG" ]]; then
+      if [[ -r /proc/config.gz ]]; then
+        KCONFIG="/proc/config.gz"
+      elif [[ -r "/boot/config-$(uname -r)" ]]; then
+        KCONFIG="/boot/config-$(uname -r)"
+      else
+        echo "Error: --kout not supplied and no /proc/config.gz or /boot/config-$(uname -r) found." >&2
+        exit 1
+      fi
+    fi
+    if [[ "$KCONFIG" == *.gz ]]; then
+      gzip -dc "$KCONFIG" > "${KOUT}/.config"
+    else
+      cp "$KCONFIG" "${KOUT}/.config"
+    fi
+    if [[ "$LLVM_VAL" == "auto" ]]; then
+      if grep -q '^CONFIG_CC_IS_CLANG=y$' "${KOUT}/.config"; then
+        LLVM_VAL=1
+      else
+        LLVM_VAL=0
+      fi
+    fi
+    PREP_ARGS=(
+      -C "$KSRC"
+      "O=${KOUT}"
+      "ARCH=${ARCH_VAL}"
+      "-j${JOBS}"
+    )
+    if [[ "$LLVM_VAL" == "1" ]]; then
+      PREP_ARGS+=("LLVM=1")
+    fi
+    echo "==> Preparing lightweight kernel headers from ${KCONFIG}..."
+    make "${PREP_ARGS[@]}" olddefconfig modules_prepare
+    MODPOST_EXTRA+=("KBUILD_MODPOST_WARN=1")
+  fi
+fi
+
+KOUT="$(cd "$KOUT" && pwd)"
+if [[ ! -f "${KOUT}/.config" ]]; then
+  echo "Error: --kout ($KOUT) must contain .config." >&2
   exit 1
 fi
 
@@ -89,39 +136,39 @@ if [[ "$LLVM_VAL" == "auto" ]]; then
   fi
 fi
 
-TMPDIR="$(mktemp -d)"
-cleanup() { rm -rf "$TMPDIR"; }
-trap cleanup EXIT
-
-mkdir -p "${TMPDIR}/drivers/power/supply"
-cp "$ORIG_C" "${TMPDIR}/drivers/power/supply/qcom_battmgr.c"
+MODDIR="${TMPDIR}/mod"
+mkdir -p "${MODDIR}/drivers/power/supply"
+cp "$ORIG_C" "${MODDIR}/drivers/power/supply/qcom_battmgr.c"
 
 echo "==> Applying kernel patch in temporary workspace..."
 (
-  cd "$TMPDIR"
+  cd "$MODDIR"
   patch -p1 --batch --forward < "$PATCH_FILE"
 )
 
-mv "${TMPDIR}/drivers/power/supply/qcom_battmgr.c" "${TMPDIR}/qcom_battmgr.c"
+mv "${MODDIR}/drivers/power/supply/qcom_battmgr.c" "${MODDIR}/qcom_battmgr.c"
 
-cat > "${TMPDIR}/Kbuild" <<'EOF'
+cat > "${MODDIR}/Kbuild" <<'EOF'
 obj-m := qcom_battmgr.o
 EOF
 
 MAKE_ARGS=(
   -C "$KOUT"
-  "M=${TMPDIR}"
+  "M=${MODDIR}"
   "ARCH=${ARCH_VAL}"
   "-j${JOBS}"
 )
 if [[ "$LLVM_VAL" == "1" ]]; then
   MAKE_ARGS+=("LLVM=1")
 fi
+if [[ ${#MODPOST_EXTRA[@]} -gt 0 ]]; then
+  MAKE_ARGS+=("${MODPOST_EXTRA[@]}")
+fi
 
 echo "==> Building qcom_battmgr.ko (ARCH=${ARCH_VAL}, LLVM=${LLVM_VAL})..."
 make "${MAKE_ARGS[@]}" modules
 
-KO_PATH="${TMPDIR}/qcom_battmgr.ko"
+KO_PATH="${MODDIR}/qcom_battmgr.ko"
 if [[ ! -f "$KO_PATH" ]]; then
   echo "Error: build finished without producing qcom_battmgr.ko" >&2
   exit 1

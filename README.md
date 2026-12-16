@@ -1,8 +1,8 @@
 # xiaomi-sheng-bypass-charging
 
-Hardware bypass charging (`charge_behaviour`) and SOC charge limiting (`charge_control_end_threshold`) for **Xiaomi Pad 6S Pro 12.4 (`sheng` / N81A / SM8550)** on mainline Linux.
+Hardware bypass charging (`charge_behaviour`), SOC charge limiting (`charge_control_end_threshold`), Denial-native GTK4/Libadwaita control center, top-bar system tray, and real-time Waydroid/Droidloom auto-bypass for **Xiaomi Pad 6S Pro 12.4 (`sheng` / N81A / SM8550)** on mainline Linux.
 
-> 为运行主线 Linux（Arch Linux ARM / Debian）的小米平板 6S Pro 12.4（`sheng`）提供**原生硬件级旁路供电**与**充电上限保护**，并通过标准 Linux `power_supply` ABI 无缝对接 GNOME / KDE（UPower）以及零依赖命令行工具 `sheng-bypass-charging`。
+> 为运行主线 Linux（Arch Linux ARM / Debian + **Denial 桌面** / GNOME / KDE）的小米平板 6S Pro 12.4（`sheng`）提供**原生硬件级旁路供电**、**充电上限保护**、**可视化控制中心**、**Denial 顶栏托盘**以及 **Waydroid / Droidloom Android 应用与游戏自动旁路联动**。
 
 ---
 
@@ -27,36 +27,69 @@ Hardware bypass charging (`charge_behaviour`) and SOC charge limiting (`charge_c
 
 ---
 
-## 2. 仓库结构
+## 2. Denial 桌面与 Waydroid / Droidloom 深度适配
+
+- **Denial 原生视觉控制中心（`sheng-bypass-charging-gui`）**
+  - 基于 **GTK4 + Libadwaita + Cairo**，自动读取 `~/.config/denial/settings.json` 中的暗色主题、强调色与圆角配置，适配平板 HiDPI 触控操作与侧边分屏尺寸。
+  - 内置**实时硬件供电路径动画图**（USB-C → PM8550B Buck → 整机 / 电池组），一眼区分「硬件旁路直供（~0 mA）」「充电中」「上限保护旁路」「旁路补电」状态。
+  - 支持通过 **Polkit (`pkexec`)** 图形弹窗保存开机默认策略，无需进终端敲 `sudo`。
+- **Denial 顶栏原生托盘与后台守护（`sheng-bypass-charging-tray`）**
+  - 纯 `Gio.DBus` + Cairo 动态矢量图标实现 `StatusNotifierItem` 与 `com.canonical.dbusmenu`（无 GTK3 依赖），原生融入 Denial 顶栏磨砂玻璃菜单：
+    - **左键**：打开/置顶控制中心
+    - **中键**：一键开关硬件旁路并弹出 Denial 桌面通知
+    - **右键**：查看实时电流/功率、切换三种模式、调整 60%/80%/90%/100% 充电上限、开关 Android 自动旁路
+- **Waydroid & Droidloom 零轮询自动旁路**
+  - 原生接入 Denial / Wayland 标准 `ext_foreign_toplevel_list_v1` 窗口协议（0% 空闲 CPU），精准识别正在打开的 **Waydroid** 与 **Droidloom** Android 窗口（不误判后台常驻的 `droidloomd`），同时支持 Steam (`steam_app_*`) / Gamescope 与自定义应用列表。
+  - 打开游戏/Android 应用窗口自动切入硬件旁路降温；退出 3 秒后自动恢复原充电策略（若用户已手动开启旁路则不强行关闭）。
+  - 在控制中心内置「一键旁路启动」按钮，可直接为 Droidloom / Waydroid 应用开启旁路并启动。
+
+---
+
+## 3. 仓库结构
 
 ```text
 xiaomi-sheng-bypass-charging/
 ├── kernel/
 │   └── 0001-power-supply-qcom_battmgr-xiaomi-sm8550-bypass-charging-and-threshold.patch
+├── src/sheng_bypass_charging/
+│   ├── core.py                               # sysfs 控制、遥测判定、pkexec 提权与 Denial 主题读取
+│   ├── watcher.py                            # Wayland ext-foreign-toplevel + Waydroid/Droidloom 自动旁路引擎
+│   ├── cli.py                                # 命令行主逻辑
+│   ├── gui.py                                # Denial 适配 GTK4 + Libadwaita + Cairo 图形控制中心
+│   └── tray.py                               # Denial 顶栏 StatusNotifierItem + DBusMenu 托盘守护
 ├── bin/
-│   └── sheng-bypass-charging                 # 零依赖 Python 3 CLI
+│   ├── sheng-bypass-charging                 # 命令行工具
+│   ├── sheng-bypass-charging-gui             # 图形控制中心入口
+│   └── sheng-bypass-charging-tray            # 顶栏托盘与后台自动旁路守护入口
+├── desktop/
+│   ├── org.xiaomi.ShengBypassCharging.desktop
+│   └── xiaomi-sheng-bypass-charging.svg
+├── polkit/
+│   └── org.xiaomi.sheng-bypass-charging.policy
 ├── config/
 │   └── xiaomi-sheng-bypass-charging.conf     # 开机默认策略（默认安全：MODE=auto, LIMIT=100）
 ├── udev/
 │   └── 90-xiaomi-sheng-bypass-charging.rules # 允许 wheel/sudo/plugdev 用户免 sudo 切换
 ├── systemd/
-│   └── xiaomi-sheng-bypass-charging.service  # 开机自动应用 /etc/xiaomi-sheng-bypass-charging.conf
+│   ├── xiaomi-sheng-bypass-charging.service       # 开机自动应用系统默认策略
+│   └── xiaomi-sheng-bypass-charging-tray.service  # 用户级顶栏托盘与自动旁路守护
 ├── scripts/
 │   ├── build-module.sh                       # 单模块编译 qcom_battmgr.ko（不污染内核源码）
-│   ├── install-module-updates.sh             # 安装/卸载到 /usr/lib/modules/$(uname -r)/updates/
-│   └── install-local.sh                      # 一键安装/卸载用户态工具、udev、systemd
+│   ├── install-module-updates.sh             # 安装/卸载到 updates/ 并支持 --reload 热重载
+│   └── install-local.sh                      # 安装/卸载 CLI、GUI、托盘、Polkit、udev 与桌面入口
 ├── packaging/
 │   ├── deb/                                  # Debian / debian-sheng 打包脚本（兼容 archlinux-sheng deb2pkg.sh）
 │   └── arch/PKGBUILD                         # Arch Linux ARM 原生 PKGBUILD
 └── tests/
-    └── test_cli.py                           # CLI 单元测试
+    ├── test_cli.py                           # CLI 单元测试
+    └── test_watcher_and_tray.py              # 自动旁路引擎与托盘 D-Bus 布局单元测试
 ```
 
 ---
 
-## 3. 快速开始（无需重编整套内核）
+## 4. 快速开始（支持热重载，无需重编整套内核）
 
-### 步骤 A：单模块编译并安装 `qcom_battmgr.ko`
+### 步骤 A：单模块编译 `qcom_battmgr.ko`
 
 只需已有的 `sm8550-mainline` 源码与构建目录（约 5 秒完成，不修改内核源码树，且完整保留 `qcom_battmgr_set_keyboard_plugin` 符号供官方键盘驱动使用）：
 
@@ -64,113 +97,69 @@ xiaomi-sheng-bypass-charging/
 ./scripts/build-module.sh \
   --ksrc /path/to/sm8550-mainline/src \
   --kout /path/to/sm8550-mainline/build/kernel-out
-
-sudo ./scripts/install-module-updates.sh --install
 ```
 
-安装到 `/usr/lib/modules/$(uname -r)/updates/xiaomi-sheng-bypass-charging/` 后，不会覆盖发行版内核包拥有的原文件；卸载只需：
+### 步骤 B：通过 `pkexec`（或 `sudo`）安装并热重载生效
 
 ```bash
-sudo ./scripts/install-module-updates.sh --uninstall
+# 安装内核模块覆盖并尝试无重启热重载（自动安全暂停/恢复 xiaomi-sheng-devauth 与键盘驱动）
+pkexec ./scripts/install-module-updates.sh --install --reload
+
+# 安装 CLI、GTK4 控制中心、Denial 顶栏托盘、Polkit 规则、udev 规则与 systemd 服务
+pkexec ./scripts/install-local.sh --install
+
+# 开启 Denial 顶栏托盘与 Waydroid/Droidloom 自动旁路守护（开机自启）
+systemctl --user enable --now xiaomi-sheng-bypass-charging-tray.service
 ```
 
-### 步骤 B：安装用户态工具、udev 规则与 systemd 服务
+卸载回退同样一键完成：
 
 ```bash
-sudo ./scripts/install-local.sh --install
-```
-
-然后重启设备加载新版 `qcom_battmgr.ko`（或在无依赖阻塞时手动重载）：
-
-```bash
-sudo systemctl reboot
+systemctl --user disable --now xiaomi-sheng-bypass-charging-tray.service
+pkexec ./scripts/install-module-updates.sh --uninstall --reload
+pkexec ./scripts/install-local.sh --uninstall
 ```
 
 ---
 
-## 4. 日常使用指南
+## 5. 日常使用指南
 
-安装 udev 规则后，`wheel`（Arch）或 `sudo`/`plugdev`（Debian/Ubuntu）组用户**无需 `sudo`** 即可控制：
+- **桌面入口**：在 Denial 启动器搜索 **“旁路供电”** 或点击顶栏托盘图标即可打开控制中心。
+- **命令行控制**（安装 udev 规则后 `wheel` / `sudo` / `plugdev` 组用户免 `sudo`）：
 
 ```bash
-# 查看当前状态、硬件判定与实时功率/电流遥测
-sheng-bypass-charging status
-sheng-bypass-charging status --json
-
-# 开启 / 关闭 / 切换硬件旁路供电（电池电流 ~0 mA，USB 直供整机）
-sheng-bypass-charging on
-sheng-bypass-charging off
-sheng-bypass-charging toggle
-
-# 亮屏/使用时旁路供电，合盖休眠后自动允许充电
-sheng-bypass-charging on --awake
-
-# 设置充电上限（如 80% 停充转旁路，75% 以下恢复充电）；取消上限写 off 或 100
-sheng-bypass-charging limit 80
-sheng-bypass-charging limit off
-
-# 仅在运行某个高负载程序或游戏期间开启旁路，退出或 Ctrl-C 后自动还原原状态
-sheng-bypass-charging run -- my-heavy-workload
-# Steam 游戏启动选项：
-# sheng-bypass-charging run -- %command%
-
-# 保存开机默认配置（写入 /etc/xiaomi-sheng-bypass-charging.conf 并立即生效）
-sudo sheng-bypass-charging persist --limit 80 --mode auto
-
-# 自检内核补丁、sysfs ABI 与权限状态
-sheng-bypass-charging doctor
+sheng-bypass-charging status               # 查看当前状态、实时功率与遥测
+sheng-bypass-charging status --json        # JSON 机器可读输出
+sheng-bypass-charging on                   # 开启持续硬件旁路（电池 ~0 mA）
+sheng-bypass-charging on --awake           # 亮屏旁路，休眠自动恢复充电
+sheng-bypass-charging off                  # 关闭旁路，恢复正常充电（或已设电量上限）
+sheng-bypass-charging toggle               # 快捷切换
+sheng-bypass-charging limit 80             # 80% 停充转旁路（75% 以下回充）
+sheng-bypass-charging limit off            # 取消充电上限
+sheng-bypass-charging run -- <cmd...>      # 运行高负载/Steam 游戏期间自动旁路，退出还原
+sheng-bypass-charging persist --pkexec --limit 80 --mode auto
+sheng-bypass-charging gui                  # 启动图形控制中心
+sheng-bypass-charging doctor               # 完整自检
 ```
 
-### 桌面环境（GNOME / KDE）原生集成
+---
 
-打入本内核补丁后，`charge_control_end_threshold` 遵循标准 Linux ABI（初始值为 `100`）：
-- **GNOME Settings → Power → Preserve Battery Health** 和 **KDE System Settings → Power Management → Charge Limit** 会通过 **UPower 1.91+** 自动识别并直接控制 80% 充停旁路，无需任何第三方插件。
-- 直接读写 sysfs 同样有效：
+## 6. 上游合入与发行版打包
+
+- **合入 `ianchb/sm8550-mainline`**：
   ```bash
-  cat /sys/class/power_supply/qcom-battmgr-bat/charge_behaviour
-  # [auto] inhibit-charge inhibit-charge-awake
-
-  echo inhibit-charge > /sys/class/power_supply/qcom-battmgr-bat/charge_behaviour
-  echo 80 > /sys/class/power_supply/qcom-battmgr-bat/charge_control_end_threshold
+  git -C /path/to/sm8550-mainline am \
+    /path/to/xiaomi-sheng-bypass-charging/kernel/0001-power-supply-qcom_battmgr-xiaomi-sm8550-bypass-charging-and-threshold.patch
   ```
-
----
-
-## 5. 上游合入与发行版打包
-
-### 合入 `ianchb/sm8550-mainline` 内核树
-
-本仓库 `kernel/0001-power-supply-qcom_battmgr-xiaomi-sm8550-bypass-charging-and-threshold.patch` 可直接以 `git am` 合入 `sm8550-mainline`：
-
-```bash
-git -C /path/to/sm8550-mainline am \
-  /path/to/xiaomi-sheng-bypass-charging/kernel/0001-power-supply-qcom_battmgr-xiaomi-sm8550-bypass-charging-and-threshold.patch
-```
-
-### 打包 `.deb`（适用于 `debian-sheng` 与 `code002-2/archlinux-sheng` 的 `deb2pkg.sh`）
-
-```bash
-./packaging/deb/build-deb.sh
-# 输出 dist/xiaomi-sheng-bypass-charging_0.1.0-1_all.deb
-```
-
-### Arch Linux ARM 原生打包
-
-```bash
-cd packaging/arch && makepkg -si
-```
-
----
-
-## 6. 验证测试
-
-- 运行用户态 CLI 单元测试：
+- **打包 `.deb`**（适用于 `debian-sheng` 与 `code002-2/archlinux-sheng` 的 `deb2pkg.sh`）：
   ```bash
-  python3 -m unittest discover -s tests -v
+  ./packaging/deb/build-deb.sh
+  # 输出 dist/xiaomi-sheng-bypass-charging_0.2.0-1_all.deb
   ```
-- 实机旁路验证建议在**电量低于 95%** 时插上 PD/PPS 充电器，观察 `sheng-bypass-charging on` 前后 `sheng-bypass-charging status` 的变化：
-  - 关闭旁路：`Battery: +1500 ~ +4000 mA (Charging)`
-  - 开启旁路：`Battery: ~0 mA (Not charging)`，`USB input: online, > 0 W`，`State: ACTIVE (hardware bypass)`
+- **Arch Linux ARM 原生打包**：
+  ```bash
+  cd packaging/arch && makepkg -si
+  ```
 
 ---
 
