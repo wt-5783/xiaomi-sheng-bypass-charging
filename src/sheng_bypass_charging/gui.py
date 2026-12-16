@@ -12,8 +12,8 @@ import sys
 import threading
 from typing import Any
 
-# Set safe GL renderer default if invoked via `sheng-bypass-charging gui` before GTK loads.
-os.environ.setdefault("GSK_RENDERER", "gl")
+# Set deterministic Cairo renderer default if invoked via `sheng-bypass-charging gui` before GTK loads.
+os.environ.setdefault("GSK_RENDERER", "cairo")
 
 import cairo
 import gi
@@ -798,9 +798,9 @@ class BypassWindow(Adw.ApplicationWindow):
         self._load_prefs_into_ui()
         self.refresh_all()
 
-        # 1.5s telemetry refresh + low-power 10fps flow animation (only while focused)
+        # 1.5s telemetry refresh + low-power gentle flow animation (only while focused)
         GLib.timeout_add(1500, self._on_periodic_refresh)
-        GLib.timeout_add(100, self._on_animation_tick)
+        GLib.timeout_add(140, self._on_animation_tick)
 
     def _make_metric_tile(self, title: str, primary: str, secondary: str) -> tuple[Gtk.Box, Gtk.Label, Gtk.Label]:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
@@ -1310,6 +1310,8 @@ def _install_css(theme: dict[str, Any]) -> None:
         muted_pill_fg = "#94a3b8"
         preset_bg = "#222b3b"
         preset_hover = "#2a3548"
+        trough_bg = "#273145"
+        thumb_bg = "#f8fafc"
         accent_bg = "#10b981"
         accent_fg = "#041610"
         accent_text = "#34d399"
@@ -1324,6 +1326,8 @@ def _install_css(theme: dict[str, Any]) -> None:
         muted_pill_fg = "#475569"
         preset_bg = "#eef2f7"
         preset_hover = "#e2e8f0"
+        trough_bg = "#dbe3ee"
+        thumb_bg = "#ffffff"
         accent_bg = "#059669"
         accent_fg = "#ffffff"
         accent_text = "#059669"
@@ -1337,6 +1341,7 @@ def _install_css(theme: dict[str, Any]) -> None:
         --view-bg-color: {win_bg};
         --headerbar-bg-color: {hdr_bg};
         --card-bg-color: {card_bg};
+        --shade-color: transparent;
     }}
     window.background {{
         background-color: {win_bg};
@@ -1345,6 +1350,69 @@ def _install_css(theme: dict[str, Any]) -> None:
     headerbar {{
         background-color: {hdr_bg};
         box-shadow: none;
+    }}
+    list.boxed-list,
+    list.boxed-list > row,
+    .card,
+    button,
+    togglebutton,
+    toast {{
+        box-shadow: none;
+    }}
+    list.boxed-list {{
+        border: 1px solid {border};
+        border-radius: {radius}px;
+    }}
+    /* Crisp, zero-shadow Gtk.Scale ("充电条") styling */
+    scale {{
+        padding-top: 8px;
+        padding-bottom: 8px;
+    }}
+    scale > trough {{
+        min-height: 6px;
+        border-radius: 999px;
+        background-color: {trough_bg};
+        border: none;
+        box-shadow: none;
+    }}
+    scale > trough > highlight {{
+        min-height: 6px;
+        border-radius: 999px;
+        background-color: {accent_bg};
+        border: none;
+        box-shadow: none;
+    }}
+    scale > trough > slider,
+    scale > trough > slider:hover,
+    scale > trough > slider:active,
+    scale > trough > slider:focus,
+    scale > trough > slider:backdrop,
+    scale > trough > slider:disabled {{
+        min-width: 18px;
+        min-height: 18px;
+        margin: -6px;
+        border-radius: 999px;
+        background-color: {thumb_bg};
+        border: 2px solid {accent_bg};
+        box-shadow: none;
+        outline: none;
+    }}
+    scale > trough > slider:hover,
+    scale > trough > slider:active {{
+        border-width: 3px;
+    }}
+    /* Crisp, zero-shadow Gtk.Switch styling */
+    switch,
+    switch > slider,
+    switch:checked > slider {{
+        box-shadow: none;
+    }}
+    switch > slider {{
+        background-color: {thumb_bg};
+        border: 1px solid {border};
+    }}
+    switch:checked > slider {{
+        border-color: {accent_bg};
     }}
     .tnum {{
         font-feature-settings: "tnum";
