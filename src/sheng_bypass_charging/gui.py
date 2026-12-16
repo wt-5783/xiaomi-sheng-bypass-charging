@@ -1363,28 +1363,37 @@ def _install_css(theme: dict[str, Any]) -> None:
         border: 1px solid {border};
         border-radius: {radius}px;
     }}
-    /* Crisp, zero-shadow Gtk.Scale ("充电条") styling */
+    /* Crisp, zero-shadow Gtk.Scale ("充电条"): fixed trough height, only thumb scales gently */
     scale {{
-        padding-top: 8px;
-        padding-bottom: 8px;
+        padding-top: 9px;
+        padding-bottom: 9px;
     }}
-    scale > trough {{
+    scale > trough,
+    scale:hover > trough,
+    scale:active > trough,
+    scale.horizontal.fine-tune > trough {{
         min-height: 6px;
+        margin: 0;
         border-radius: 999px;
         background-color: {trough_bg};
+        background-image: none;
         border: none;
         box-shadow: none;
     }}
-    scale > trough > highlight {{
+    scale > trough > highlight,
+    scale:hover > trough > highlight,
+    scale:active > trough > highlight,
+    scale.horizontal.fine-tune > trough > highlight {{
         min-height: 6px;
+        margin: 0;
         border-radius: 999px;
         background-color: {accent_bg};
+        background-image: none;
         border: none;
         box-shadow: none;
     }}
     scale > trough > slider,
-    scale > trough > slider:hover,
-    scale > trough > slider:active,
+    scale.horizontal.fine-tune > trough > slider,
     scale > trough > slider:focus,
     scale > trough > slider:backdrop,
     scale > trough > slider:disabled {{
@@ -1396,10 +1405,29 @@ def _install_css(theme: dict[str, Any]) -> None:
         border: 2px solid {accent_bg};
         box-shadow: none;
         outline: none;
+        transform: scale(1.0);
+        transition: transform 120ms ease;
     }}
-    scale > trough > slider:hover,
-    scale > trough > slider:active {{
-        border-width: 3px;
+    scale:hover > trough > slider,
+    scale > trough > slider:hover {{
+        min-width: 18px;
+        min-height: 18px;
+        margin: -6px;
+        background-color: {thumb_bg};
+        border: 2px solid {accent_bg};
+        box-shadow: none;
+        transform: scale(1.12);
+    }}
+    scale:active > trough > slider,
+    scale > trough > slider:active,
+    scale.horizontal.fine-tune:active > trough > slider {{
+        min-width: 18px;
+        min-height: 18px;
+        margin: -6px;
+        background-color: {thumb_bg};
+        border: 2px solid {accent_bg};
+        box-shadow: none;
+        transform: scale(1.18);
     }}
     /* Crisp, zero-shadow Gtk.Switch styling */
     switch,
