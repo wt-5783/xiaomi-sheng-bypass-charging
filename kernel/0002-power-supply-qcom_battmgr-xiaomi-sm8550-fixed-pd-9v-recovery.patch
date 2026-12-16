@@ -1,0 +1,799 @@
+From: wt-5783 <198367017+wt-5783@users.noreply.github.com>
+Subject: [PATCH] power: supply: qcom_battmgr: recover Xiaomi SM8550 Fixed PD stuck at 5V
+
+On Xiaomi SM8550 (e.g. Xiaomi Pad 6S Pro 12.4 / sheng) ADSP ChargerPD
+firmware, Fixed-PD hubs and docks that strip PPS APDOs and advertise
+standard Fixed PDOs (5V/3A, 9V/3A, ...) initially negotiate 5V / 1.6A
+(RDO 0x130280a0), then rely on ADSP's ICM state machine transitioning
+from S_ICM_NCP_STBY (2) into S_ICM_SCP_INOV (4) to request 9V / 2.0A
+(RDO 0x230320c8).
+
+At 5V through a USB-C hub/dock, PM8550B USBIN quickly hits its 4.6V AICL
+floor (~0.63 A = ~2.9 W), forcing the battery to discharge even under
+light desktop load and hardware bypass charging. Three firmware bugs in
+ADSP ChargerPD can leave the port latched at 5V / 1.6A indefinitely:
+
+  1. icm_ncp_stby only transitions to 9V when chg_status == 3 (Fast) or
+     (chg_status == 4 (Taper) && soc_x100 <= 9799). If bypass (0xdb) or
+     charge limit (0x70) disables charging (chg_status == 7) during
+     attach/replug/VBUS sag, OR if SOC >= 98% (where PM8550B enters
+     Taper even after disabling bypass/limit), ADSP never leaves STBY.
+  2. icm_scp_inov_main omits a low-VBUS retry for Fixed PD (0xf) when
+     the single initial 9V request collides with dock DR_Swap or DP
+     Alt-Mode VDMs, leaving vadp_mv latched at 9000 mV while PD stays
+     at 5V / 1.6A.
+  3. pe_vdm_cust_cmd_ack_init (PE state 152 / 0x98) returns early
+     without setting UVDM_STATE or returning to PE_SNK_Ready (state 31)
+     whenever a non-Xiaomi USB-C dock echoes a 1-object Xiaomi UVDM
+     probe (cmd=1, NumberOfDataObject=1, e.g. from xiaomi-mipps-auth).
+     Because state 152 has main == NULL, ADSP's USB-PD Policy Engine
+     deadlocks permanently, pe_is_idle() returns 0 forever,
+     DeferEventQueue fills to 8/8, and all subsequent PD contract
+     requests (5V -> 9V) are silently dropped — even across soft reboot.
+
+Fix all three transparently in RAM without dropping VBUS, USB, or DP:
+
+  - Detect stuck Fixed PD (online, real_type == PD, voltage_max <= 5V,
+    Fixed 9V PDO#2, pd_verifed == 0, fastchg_mode == 0, verify_process
+    == 0) automatically after USB attach/change, PDR init, and resume,
+    with bounded retry budget and automatic deferral while
+    verify_process == 1 (MiPPS auth).
+  - Pass 1 (fast path, never touches VDM when PE is healthy): run the
+    two-stage ICM recovery using XM_BATT_PD_VERIFED (0x18) = 0:
+      Stage A: exit 0x70, set 0xdb = 1 (chg_status == 7), send 0x18 = 0
+               to exit any stale SCP_INOV state into STBY and clear any
+               PM8550B EoC latch.
+      Stage B: briefly set 0xdb = 0 (chg_status == 3/4 even at 98-100%
+               SOC) and send 0x18 = 0, hitting icm_core_event_screening's
+               direct STBY -> SCP_INOV path (requesting 9V / 2.0A
+               without the 97.99% SOC guard).
+  - Fallback PE deadlock rescue (only if Pass 1 stayed at 5V with
+    XM_BATT_UVDM_STATE == 0 and MiPPS inactive): send
+    XM_BATT_VDM_CMD_REMOVE_COMPENSATION (0x13, cmd=7, data=0), which
+    bypasses DeferEventQueue via lpm_add_dpm_request_event(RT=16),
+    moves PE 152 -> 157 -> 159 (nak_init after 50 ms) -> 31
+    (PE_SNK_Ready) without touching the verified flag or VBUS, drains
+    DeferEventQueue, and runs Pass 2 if draining alone did not already
+    negotiate 9V / 2.0A.
+  - Stage C: always restore the user's charge_behaviour and
+    charge_control_end_threshold (keeping 9V / 2.0A locked).
+  - Expose `xiaomi/recover_fixed_pd_9v` (RW) for on-demand userspace
+    triggering and status inspection.
+
+---
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 7f85598..b9ec96c 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -5,6 +5,7 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ #include <linux/auxiliary_bus.h>
++#include <linux/delay.h>
+ #include <linux/devm-helpers.h>
+ #include <linux/hex.h>
+ #include <linux/jiffies.h>
+@@ -182,6 +183,38 @@ enum qcom_battmgr_variant {
+ #define XM_BYPASS_SYNC_RETRY_MS			500
+ #define XM_BYPASS_SYNC_MAX_RETRIES		5
+ 
++#define XM_PD_FIXED_TYPE_SHIFT			30
++#define XM_PD_FIXED_VOLT_SHIFT			10
++#define XM_PD_FIXED_VOLT_MASK			0x3ff
++#define XM_PD_FIXED_VOLT_UNIT_MV		50
++#define XM_PD_FIXED_9V_MV			9000
++#define XM_PD_5V_UV				5000000
++#define XM_PD_9V_UV				9000000
++
++#define XM_PD_RECOVER_ATTACH_DELAY_MS		7000
++#define XM_PD_RECOVER_RETRY_DELAY_MS		3500
++#define XM_PD_RECOVER_MAX_ATTEMPTS		3
++#define XM_PD_RECOVER_MAX_BUSY_RETRIES		6
++#define XM_PD_RECOVER_STAGE_A_SETTLE_MS		150
++#define XM_PD_RECOVER_STAGE_A_POST_MS		200
++#define XM_PD_RECOVER_STAGE_B_SETTLE_MS		300
++#define XM_PD_RECOVER_POLL_STEP_MS		200
++#define XM_PD_RECOVER_PASS1_POLL_STEPS		6
++#define XM_PD_RECOVER_PASS2_POLL_STEPS		10
++#define XM_PD_RECOVER_POKE2_STEP		4
++#define XM_PD_RECOVER_VDM_UNSTICK_MS		350
++#define XM_PD_RECOVER_VDM_SETTLE_STEP_MS	250
++#define XM_PD_RECOVER_VDM_SETTLE_STEPS		6
++
++enum qcom_battmgr_xm_pd_recover_state {
++	XM_PD_RECOVER_IDLE = 0,
++	XM_PD_RECOVER_ALREADY_9V,
++	XM_PD_RECOVER_RECOVERED,
++	XM_PD_RECOVER_NOT_APPLICABLE,
++	XM_PD_RECOVER_BUSY,
++	XM_PD_RECOVER_FAILED,
++};
++
+ struct qcom_battmgr_enable_request {
+ 	struct pmic_glink_hdr hdr;
+ 	__le32 battery_id;
+@@ -446,6 +479,12 @@ struct qcom_battmgr {
+ 	bool xiaomi_bypass_pending_reapply;
+ 	unsigned int xiaomi_bypass_retries;
+ 
++	struct delayed_work xiaomi_pd_recover_work;
++	bool xiaomi_pd_budget_reset;
++	unsigned int xiaomi_pd_recover_attempts;
++	unsigned int xiaomi_pd_busy_retries;
++	enum qcom_battmgr_xm_pd_recover_state xiaomi_pd_recover_state;
++
+ 	/*
+ 	 * @lock is used to prevent concurrent power supply requests to the
+ 	 * firmware, as it then stops responding.
+@@ -801,10 +840,504 @@ retry:
+ 	mutex_unlock(&battmgr->xiaomi_charge_lock);
+ }
+ 
++static bool qcom_battmgr_xiaomi_pdo_is_fixed_9v(u32 pdo)
++{
++	u32 type = pdo >> XM_PD_FIXED_TYPE_SHIFT;
++	u32 mv = ((pdo >> XM_PD_FIXED_VOLT_SHIFT) & XM_PD_FIXED_VOLT_MASK) *
++		 XM_PD_FIXED_VOLT_UNIT_MV;
++
++	return type == 0 && mv == XM_PD_FIXED_9V_MV;
++}
++
++static const char *qcom_battmgr_xiaomi_pd_state_str(enum qcom_battmgr_xm_pd_recover_state state)
++{
++	switch (state) {
++	case XM_PD_RECOVER_ALREADY_9V:
++		return "already_9v";
++	case XM_PD_RECOVER_RECOVERED:
++		return "recovered";
++	case XM_PD_RECOVER_NOT_APPLICABLE:
++		return "not_applicable";
++	case XM_PD_RECOVER_BUSY:
++		return "busy";
++	case XM_PD_RECOVER_FAILED:
++		return "failed";
++	case XM_PD_RECOVER_IDLE:
++	default:
++		return "idle";
++	}
++}
++
++/*
++ * Check whether the Xiaomi SM8550 ADSP ChargerPD firmware is stuck on its
++ * initial 5V/1.6A Fixed PD contract despite the partner advertising a 9V Fixed
++ * PDO#2. This happens for two firmware reasons on non-PPS Fixed PD hubs/docks:
++ *
++ *  1) icm_ncp_stby refuses to transition STBY -> SCP_INOV (9V/2A) whenever
++ *     charging is disabled (0xdb/0x70, chg_status == 7) OR SOC >= 98% in Taper
++ *     (chg_status == 4 && soc_x100 > 9799).
++ *  2) icm_scp_inov_main omits a vbus <= 6.5V retry for Fixed PD (0xf) if the
++ *     single initial 9V request collided with DR_Swap / DP Alt-Mode handshake.
++ *
++ * Returns:
++ *   1         : stuck at 5V Fixed PD with 9V PDO#2 and safe to recover
++ *   0         : already >= 9V (healthy)
++ *  -EOPNOTSUPP: offline, non-Fixed-PD (e.g. PPS/DCP), no 9V PDO#2, or MiPPS active
++ *  -EBUSY     : MiPPS/PD verification (verify_process) currently in progress
++ *  < 0        : PMIC GLINK / service error
++ */
++static int qcom_battmgr_xiaomi_check_fixed_pd_5v(struct qcom_battmgr *battmgr, u32 *out_pdo2)
++{
++	u32 real_type, pdo2, pd_verifed, fastchg_mode, verify_process;
++	int ret;
++
++	if (!READ_ONCE(battmgr->service_up))
++		return -EAGAIN;
++
++	ret = qcom_battmgr_usb_sm8350_update(battmgr, POWER_SUPPLY_PROP_ONLINE);
++	if (ret < 0)
++		return ret;
++	if (!READ_ONCE(battmgr->usb.online))
++		return -EOPNOTSUPP;
++
++	ret = qcom_battmgr_usb_sm8350_update(battmgr, POWER_SUPPLY_PROP_VOLTAGE_MAX);
++	if (ret < 0)
++		return ret;
++	if (READ_ONCE(battmgr->usb.voltage_max) >= XM_PD_9V_UV)
++		return 0;
++	if (!READ_ONCE(battmgr->usb.voltage_max) ||
++	    READ_ONCE(battmgr->usb.voltage_max) > XM_PD_5V_UV)
++		return -EOPNOTSUPP;
++
++	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_GET,
++						   XM_BATT_REAL_TYPE, 0, &real_type);
++	if (ret < 0)
++		return ret;
++	if (real_type != POWER_SUPPLY_USB_TYPE_PD)
++		return -EOPNOTSUPP;
++
++	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_GET,
++						   XM_BATT_PDO2, 0, &pdo2);
++	if (ret < 0)
++		return ret;
++	if (!qcom_battmgr_xiaomi_pdo_is_fixed_9v(pdo2))
++		return -EOPNOTSUPP;
++
++	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_GET,
++						   XM_BATT_PD_VERIFED, 0, &pd_verifed);
++	if (ret < 0)
++		return ret;
++	if (pd_verifed)
++		return -EOPNOTSUPP;
++
++	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_GET,
++						   XM_BATT_FASTCHGMODE, 0, &fastchg_mode);
++	if (ret < 0)
++		return ret;
++	if (fastchg_mode)
++		return -EOPNOTSUPP;
++
++	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_GET,
++						   XM_BATT_VERIFY_PROCESS, 0, &verify_process);
++	if (ret < 0)
++		return ret;
++	if (verify_process)
++		return -EBUSY;
++
++	if (out_pdo2)
++		*out_pdo2 = pdo2;
++	return 1;
++}
++
++/*
++ * Execute one Stage A + Stage B Fixed-PD 9V negotiation pass:
++ *   Stage A: disable charging (exit 0x70, set 0xdb=1 -> chg_status=7) and send
++ *            XM_BATT_PD_VERIFED=0 so ADSP exits any stale SCP_INOV state into
++ *            STBY and clears any PM8550B hardware EoC latch.
++ *   Stage B: briefly enable charging (0xdb=0 -> chg_status=3/4 even at 98-100%
++ *            SOC) and send XM_BATT_PD_VERIFED=0, triggering ADSP's OEM_CMD_SET
++ *            screening path directly into S_ICM_SCP_INOV (which resets vadp_mv
++ *            and requests PDO#2 9V/2A without the 97.99% SOC guard).
++ */
++static int qcom_battmgr_xiaomi_run_pd_9v_pass_locked(struct qcom_battmgr *battmgr,
++						     int poll_steps, int poke2_step,
++						     bool *recovered)
++{
++	int ret, i;
++
++	lockdep_assert_held(&battmgr->xiaomi_charge_lock);
++	*recovered = false;
++
++	/* Stage A: clear 0x70, guarantee 0xdb=1 (chg_status=7), reset stale SCP_INOV -> STBY */
++	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_SET,
++						   XM_BATT_SMART_CHG,
++						   XM_SMART_CHG_EXIT_NAV, NULL);
++	if (ret < 0)
++		return ret;
++	WRITE_ONCE(battmgr->xiaomi_smart_chg_active, false);
++	battmgr->xiaomi_smart_chg_val = 0;
++
++	if (battmgr->xiaomi_suspend_battery_active) {
++		ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_SET,
++							   XM_BATT_CHARGING_SUSPEND_BATTERY,
++							   0, NULL);
++		if (ret < 0)
++			return ret;
++		WRITE_ONCE(battmgr->xiaomi_suspend_battery_active, false);
++	}
++
++	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_SET,
++						   XM_BATT_CHARGING_SUSPEND_BATTERY,
++						   1, NULL);
++	if (ret < 0)
++		return ret;
++	WRITE_ONCE(battmgr->xiaomi_suspend_battery_active, true);
++
++	msleep(XM_PD_RECOVER_STAGE_A_SETTLE_MS);
++	if (!READ_ONCE(battmgr->service_up) || battmgr->xiaomi_suspended)
++		return -EAGAIN;
++
++	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_SET,
++						   XM_BATT_PD_VERIFED, 0, NULL);
++	if (ret < 0)
++		return ret;
++
++	msleep(XM_PD_RECOVER_STAGE_A_POST_MS);
++	if (!READ_ONCE(battmgr->service_up) || battmgr->xiaomi_suspended)
++		return -EAGAIN;
++
++	/* Stage B: briefly allow charging (0xdb=0 -> Fast/Taper) and poke PD_VERIFED=0 */
++	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_SET,
++						   XM_BATT_CHARGING_SUSPEND_BATTERY,
++						   0, NULL);
++	if (ret < 0)
++		return ret;
++	WRITE_ONCE(battmgr->xiaomi_suspend_battery_active, false);
++
++	msleep(XM_PD_RECOVER_STAGE_B_SETTLE_MS);
++	if (!READ_ONCE(battmgr->service_up) || battmgr->xiaomi_suspended)
++		return -EAGAIN;
++
++	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_SET,
++						   XM_BATT_PD_VERIFED, 0, NULL);
++	if (ret < 0)
++		return ret;
++
++	for (i = 0; i < poll_steps; i++) {
++		msleep(XM_PD_RECOVER_POLL_STEP_MS);
++		if (!READ_ONCE(battmgr->service_up) || battmgr->xiaomi_suspended)
++			return -EAGAIN;
++
++		ret = qcom_battmgr_usb_sm8350_update(battmgr, POWER_SUPPLY_PROP_ONLINE);
++		if (ret < 0)
++			return ret;
++		if (!READ_ONCE(battmgr->usb.online))
++			return -ENODEV;
++
++		ret = qcom_battmgr_usb_sm8350_update(battmgr, POWER_SUPPLY_PROP_VOLTAGE_MAX);
++		if (ret < 0)
++			return ret;
++		if (READ_ONCE(battmgr->usb.voltage_max) >= XM_PD_9V_UV) {
++			*recovered = true;
++			return 0;
++		}
++
++		if (poke2_step >= 0 && i == poke2_step) {
++			ret = qcom_battmgr_xiaomi_request_property(battmgr,
++								   BATTMGR_XM_PROPERTY_SET,
++								   XM_BATT_PD_VERIFED, 0, NULL);
++			if (ret < 0)
++				return ret;
++		}
++	}
++
++	return 0;
++}
++
++/*
++ * Escape ADSP ChargerPD Policy Engine state 152 (0x98, pe_vdm_cust_cmd_ack_init)
++ * deadlock without dropping VBUS/USB/DP:
++ *
++ * When a non-Xiaomi USB-C dock/hub echoes a 1-object Xiaomi UVDM (cmd=1,
++ * NumberOfDataObject=1), pe_vdm_cust_cmd_ack_init returns early without
++ * setting UVDM_STATE or returning PE to PE_SNK_Ready (state 31 / 0x1f).
++ * Because state 152 has main == NULL, PE deadlocks forever, pe_is_idle() stays
++ * 0, DeferEventQueue fills to 8/8, and all PD contract requests (5V -> 9V) are
++ * silently dropped.
++ *
++ * XM_BATT_VDM_CMD_REMOVE_COMPENSATION (0x13, cmd=7, data=0) dispatches via
++ * lpm_add_dpm_request_event(RT=16) bypassing DeferEventQueue, moves PE from
++ * 152 -> 157 (pe_vdm_cust_cmd_verified_request_init) without touching the
++ * verified flag (only cmd=6 writes it), aborts/times out in 50 ms -> 159
++ * (nak_init) -> 31 (PE_SNK_Ready) (or GET_SOURCE_CAP -> Ready on 2-VDO ACK),
++ * draining DeferEventQueue and restoring PD negotiation.
++ */
++static int qcom_battmgr_xiaomi_unstick_pe_vdm_locked(struct qcom_battmgr *battmgr)
++{
++	u32 uvdm_state = 0, pd_verifed = 0, fastchg_mode = 0, verify_process = 0;
++	int ret;
++
++	lockdep_assert_held(&battmgr->xiaomi_charge_lock);
++
++	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_GET,
++						   XM_BATT_UVDM_STATE, 0, &uvdm_state);
++	if (ret < 0)
++		return ret;
++	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_GET,
++						   XM_BATT_PD_VERIFED, 0, &pd_verifed);
++	if (ret < 0)
++		return ret;
++	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_GET,
++						   XM_BATT_FASTCHGMODE, 0, &fastchg_mode);
++	if (ret < 0)
++		return ret;
++	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_GET,
++						   XM_BATT_VERIFY_PROCESS, 0, &verify_process);
++	if (ret < 0)
++		return ret;
++
++	if (uvdm_state != 0 || pd_verifed || fastchg_mode || verify_process)
++		return 0;
++
++	dev_info(battmgr->dev,
++		 "Xiaomi Fixed PD still at %u uV; sending VDM REMOVE_COMPENSATION(0) to unstick ADSP PE\n",
++		 READ_ONCE(battmgr->usb.voltage_max));
++
++	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_SET,
++						   XM_BATT_VDM_CMD_REMOVE_COMPENSATION,
++						   0, NULL);
++	if (ret < 0)
++		return ret;
++
++	msleep(XM_PD_RECOVER_VDM_UNSTICK_MS);
++	if (!READ_ONCE(battmgr->service_up) || battmgr->xiaomi_suspended)
++		return -EAGAIN;
++
++	return 1;
++}
++
++/*
++ * Two-stage RAM-only Fixed-PD 9V contract recovery (plus PE state-152 VDM
++ * deadlock escape if Pass 1 fails to raise voltage_max above 5V):
++ *   Pass 1  : Stage A + Stage B (never touches VDM when PE is healthy).
++ *   Fallback: If still at 5V with uvdm_state == 0 and MiPPS inactive, send
++ *             XM_BATT_VDM_CMD_REMOVE_COMPENSATION(0) to return PE to
++ *             PE_SNK_Ready (31) and drain DeferEventQueue, then run Pass 2
++ *             if draining alone did not already establish 9V.
++ *   Stage C : Always restore the user's configured charge_behaviour and
++ *             charge_control_end_threshold (0xdb/0x70 keep 9V/2A intact).
++ */
++static int qcom_battmgr_xiaomi_recover_fixed_pd_9v_locked(struct qcom_battmgr *battmgr,
++							  bool *changed)
++{
++	u32 pdo2 = 0;
++	int ret, check, unstick, i;
++	bool recovered = false;
++
++	lockdep_assert_held(&battmgr->xiaomi_charge_lock);
++
++	if (changed)
++		*changed = false;
++
++	if (battmgr->xiaomi_suspended)
++		return -EAGAIN;
++
++	check = qcom_battmgr_xiaomi_check_fixed_pd_5v(battmgr, &pdo2);
++	if (check == 0) {
++		WRITE_ONCE(battmgr->xiaomi_pd_recover_state, XM_PD_RECOVER_ALREADY_9V);
++		battmgr->xiaomi_pd_recover_attempts = 0;
++		battmgr->xiaomi_pd_busy_retries = 0;
++		return 0;
++	}
++	if (check == -EOPNOTSUPP) {
++		WRITE_ONCE(battmgr->xiaomi_pd_recover_state, XM_PD_RECOVER_NOT_APPLICABLE);
++		return -EOPNOTSUPP;
++	}
++	if (check == -EBUSY) {
++		WRITE_ONCE(battmgr->xiaomi_pd_recover_state, XM_PD_RECOVER_BUSY);
++		return -EBUSY;
++	}
++	if (check < 0)
++		return check;
++
++	dev_info(battmgr->dev,
++		 "Xiaomi Fixed PD stuck at %u uV (pdo2=%08x), triggering 9V recovery\n",
++		 READ_ONCE(battmgr->usb.voltage_max), pdo2);
++
++	/* Pass 1: clean ICM STBY -> SCP_INOV transition without touching VDM */
++	ret = qcom_battmgr_xiaomi_run_pd_9v_pass_locked(battmgr,
++							XM_PD_RECOVER_PASS1_POLL_STEPS,
++							-1, &recovered);
++	if (ret < 0 || recovered)
++		goto restore;
++
++	/*
++	 * Pass 1 did not raise voltage_max above 5V: check for ADSP PE
++	 * state-152 VDM deadlock, unstick PE -> PE_SNK_Ready, let any queued
++	 * DeferEvents drain, then run Pass 2 if still at 5V.
++	 */
++	unstick = qcom_battmgr_xiaomi_unstick_pe_vdm_locked(battmgr);
++	if (unstick < 0) {
++		ret = unstick;
++		goto restore;
++	}
++
++	if (unstick > 0) {
++		for (i = 0; i < XM_PD_RECOVER_VDM_SETTLE_STEPS; i++) {
++			msleep(XM_PD_RECOVER_VDM_SETTLE_STEP_MS);
++			if (!READ_ONCE(battmgr->service_up) || battmgr->xiaomi_suspended) {
++				ret = -EAGAIN;
++				goto restore;
++			}
++
++			ret = qcom_battmgr_usb_sm8350_update(battmgr, POWER_SUPPLY_PROP_ONLINE);
++			if (ret < 0)
++				goto restore;
++			if (!READ_ONCE(battmgr->usb.online))
++				continue;
++
++			ret = qcom_battmgr_usb_sm8350_update(battmgr,
++							     POWER_SUPPLY_PROP_VOLTAGE_MAX);
++			if (ret < 0)
++				goto restore;
++			if (READ_ONCE(battmgr->usb.voltage_max) >= XM_PD_9V_UV) {
++				recovered = true;
++				goto restore;
++			}
++			if (i >= 2)
++				break;
++		}
++
++		if (!READ_ONCE(battmgr->usb.online)) {
++			ret = -ENODEV;
++			goto restore;
++		}
++
++		ret = qcom_battmgr_xiaomi_run_pd_9v_pass_locked(battmgr,
++								XM_PD_RECOVER_PASS2_POLL_STEPS,
++								XM_PD_RECOVER_POKE2_STEP,
++								&recovered);
++		if (ret < 0)
++			goto restore;
++	}
++
++	ret = recovered ? 0 : -ETIMEDOUT;
++
++restore:
++	/* Stage C: always restore user's bypass / charge-limit state */
++	if (READ_ONCE(battmgr->service_up)) {
++		int restore_ret = qcom_battmgr_xiaomi_apply_charge_state_locked(battmgr, true);
++
++		if (restore_ret < 0) {
++			dev_warn(battmgr->dev,
++				 "failed to restore Xiaomi charge state after PD recovery (%d)\n",
++				 restore_ret);
++			battmgr->xiaomi_bypass_pending_reapply = true;
++			battmgr->xiaomi_bypass_retries = 0;
++			mod_delayed_work(system_percpu_wq, &battmgr->xiaomi_bypass_work,
++					 msecs_to_jiffies(XM_BYPASS_SYNC_RETRY_MS));
++		} else {
++			battmgr->xiaomi_bypass_pending_reapply = false;
++			battmgr->xiaomi_bypass_retries = 0;
++			WRITE_ONCE(battmgr->xiaomi_bypass_last_usb_online,
++				   READ_ONCE(battmgr->usb.online));
++		}
++	}
++
++	if (changed)
++		*changed = true;
++
++	if (recovered) {
++		WRITE_ONCE(battmgr->xiaomi_pd_recover_state, XM_PD_RECOVER_RECOVERED);
++		battmgr->xiaomi_pd_recover_attempts = 0;
++		battmgr->xiaomi_pd_busy_retries = 0;
++		dev_info(battmgr->dev,
++			 "Xiaomi Fixed PD recovered to %u uV\n",
++			 READ_ONCE(battmgr->usb.voltage_max));
++	} else if (ret == -ETIMEDOUT) {
++		WRITE_ONCE(battmgr->xiaomi_pd_recover_state, XM_PD_RECOVER_FAILED);
++		dev_warn(battmgr->dev,
++			 "Xiaomi Fixed PD 9V recovery timed out (voltage_max=%u uV)\n",
++			 READ_ONCE(battmgr->usb.voltage_max));
++	}
++
++	return ret;
++}
++
++static void qcom_battmgr_xiaomi_pd_recover_worker(struct work_struct *work)
++{
++	struct qcom_battmgr *battmgr =
++		container_of(work, struct qcom_battmgr, xiaomi_pd_recover_work.work);
++	bool changed = false;
++	int ret;
++
++	if (!READ_ONCE(battmgr->service_up))
++		return;
++
++	mutex_lock(&battmgr->xiaomi_charge_lock);
++	if (battmgr->xiaomi_suspended) {
++		mutex_unlock(&battmgr->xiaomi_charge_lock);
++		return;
++	}
++
++	if (READ_ONCE(battmgr->xiaomi_pd_budget_reset)) {
++		WRITE_ONCE(battmgr->xiaomi_pd_budget_reset, false);
++		battmgr->xiaomi_pd_recover_attempts = 0;
++		battmgr->xiaomi_pd_busy_retries = 0;
++	}
++
++	if (battmgr->xiaomi_pd_recover_attempts >= XM_PD_RECOVER_MAX_ATTEMPTS) {
++		/*
++		 * If the port later recovers to >= 9V or disconnects, clear the
++		 * exhausted retry budget so future sessions can auto-recover.
++		 */
++		if (!qcom_battmgr_usb_sm8350_update(battmgr, POWER_SUPPLY_PROP_ONLINE)) {
++			if (!READ_ONCE(battmgr->usb.online)) {
++				battmgr->xiaomi_pd_recover_attempts = 0;
++				battmgr->xiaomi_pd_busy_retries = 0;
++			} else if (!qcom_battmgr_usb_sm8350_update(battmgr,
++							   POWER_SUPPLY_PROP_VOLTAGE_MAX) &&
++				   READ_ONCE(battmgr->usb.voltage_max) >= XM_PD_9V_UV) {
++				battmgr->xiaomi_pd_recover_attempts = 0;
++				battmgr->xiaomi_pd_busy_retries = 0;
++			}
++		}
++		mutex_unlock(&battmgr->xiaomi_charge_lock);
++		return;
++	}
++
++	ret = qcom_battmgr_xiaomi_recover_fixed_pd_9v_locked(battmgr, &changed);
++	if (ret == -EBUSY) {
++		if (READ_ONCE(battmgr->service_up) &&
++		    ++battmgr->xiaomi_pd_busy_retries <= XM_PD_RECOVER_MAX_BUSY_RETRIES) {
++			mod_delayed_work(system_percpu_wq, &battmgr->xiaomi_pd_recover_work,
++					 msecs_to_jiffies(XM_PD_RECOVER_RETRY_DELAY_MS));
++		}
++	} else if (ret == -ETIMEDOUT || ret == -EAGAIN) {
++		if (READ_ONCE(battmgr->service_up) &&
++		    ++battmgr->xiaomi_pd_recover_attempts < XM_PD_RECOVER_MAX_ATTEMPTS) {
++			mod_delayed_work(system_percpu_wq, &battmgr->xiaomi_pd_recover_work,
++					 msecs_to_jiffies(XM_PD_RECOVER_RETRY_DELAY_MS));
++		}
++	} else if (ret == -EOPNOTSUPP) {
++		battmgr->xiaomi_pd_recover_attempts = 0;
++		battmgr->xiaomi_pd_busy_retries = 0;
++	}
++	mutex_unlock(&battmgr->xiaomi_charge_lock);
++
++	if (changed) {
++		if (battmgr->usb_psy)
++			power_supply_changed(battmgr->usb_psy);
++		if (battmgr->bat_psy)
++			power_supply_changed(battmgr->bat_psy);
++	}
++}
++
+ static void qcom_battmgr_xiaomi_reset_charge_state(struct qcom_battmgr *battmgr)
+ {
+ 	int ret;
+ 
++	cancel_delayed_work_sync(&battmgr->xiaomi_pd_recover_work);
+ 	cancel_delayed_work_sync(&battmgr->xiaomi_bypass_work);
+ 
+ 	mutex_lock(&battmgr->xiaomi_charge_lock);
+@@ -1813,6 +2346,57 @@ static ssize_t verify_digest_store(struct device *dev,
+ 
+ static DEVICE_ATTR_RW(verify_digest);
+ 
++static ssize_t recover_fixed_pd_9v_show(struct device *dev,
++					struct device_attribute *attr, char *buf)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s\n",
++			  qcom_battmgr_xiaomi_pd_state_str(READ_ONCE(battmgr->xiaomi_pd_recover_state)));
++}
++
++static ssize_t recover_fixed_pd_9v_store(struct device *dev,
++					 struct device_attribute *attr,
++					 const char *buf, size_t count)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++	bool changed = false;
++	bool trigger;
++	int ret;
++
++	ret = kstrtobool(buf, &trigger);
++	if (ret)
++		return ret;
++	if (!trigger)
++		return count;
++
++	if (!READ_ONCE(battmgr->service_up))
++		return -EAGAIN;
++
++	cancel_delayed_work_sync(&battmgr->xiaomi_pd_recover_work);
++
++	mutex_lock(&battmgr->xiaomi_charge_lock);
++	battmgr->xiaomi_pd_recover_attempts = 0;
++	battmgr->xiaomi_pd_busy_retries = 0;
++	ret = qcom_battmgr_xiaomi_recover_fixed_pd_9v_locked(battmgr, &changed);
++	mutex_unlock(&battmgr->xiaomi_charge_lock);
++
++	if (changed) {
++		if (battmgr->usb_psy)
++			power_supply_changed(battmgr->usb_psy);
++		if (battmgr->bat_psy)
++			power_supply_changed(battmgr->bat_psy);
++	}
++
++	if (ret < 0)
++		return ret;
++
++	return count;
++}
++
++static DEVICE_ATTR_RW(recover_fixed_pd_9v);
++
++
+ #define QCOM_BATTMGR_XIAOMI_ATTR_RO(_name, _prop, _format)		\
+ 	static struct qcom_battmgr_xiaomi_attr qcom_battmgr_xiaomi_attr_##_name = { \
+ 		.dev_attr = __ATTR(_name, 0444, qcom_battmgr_xiaomi_prop_show, NULL), \
+@@ -1913,6 +2497,7 @@ static struct attribute *qcom_battmgr_xiaomi_attrs[] = {
+ 	&dev_attr_request_vdm_cmd.attr,
+ 	&dev_attr_verify_slave_flag.attr,
+ 	&dev_attr_verify_digest.attr,
++	&dev_attr_recover_fixed_pd_9v.attr,
+ 	NULL
+ };
+ 
+@@ -2382,12 +2967,15 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
+ 		break;
+ 	case NOTIF_USB_PROPERTY:
+ 		power_supply_changed(battmgr->usb_psy);
+-		if (battmgr->variant == XIAOMI_BATTMGR_SM8550 &&
+-		    (READ_ONCE(battmgr->xiaomi_charge_behaviour) !=
+-		     POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO ||
+-		     READ_ONCE(battmgr->info.charge_ctrl_end) < XM_CHARGE_CTRL_END_MAX))
+-			schedule_delayed_work(&battmgr->xiaomi_bypass_work,
+-					      msecs_to_jiffies(XM_BYPASS_REAPPLY_DELAY_MS));
++		if (battmgr->variant == XIAOMI_BATTMGR_SM8550) {
++			if (READ_ONCE(battmgr->xiaomi_charge_behaviour) !=
++			    POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO ||
++			    READ_ONCE(battmgr->info.charge_ctrl_end) < XM_CHARGE_CTRL_END_MAX)
++				schedule_delayed_work(&battmgr->xiaomi_bypass_work,
++						      msecs_to_jiffies(XM_BYPASS_REAPPLY_DELAY_MS));
++			schedule_delayed_work(&battmgr->xiaomi_pd_recover_work,
++					      msecs_to_jiffies(XM_PD_RECOVER_ATTACH_DELAY_MS));
++		}
+ 		break;
+ 	case NOTIF_WLS_PROPERTY:
+ 		power_supply_changed(battmgr->wls_psy);
+@@ -2761,8 +3349,10 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 		switch (property) {
+ 		case USB_ONLINE:
+ 			battmgr->usb.online = le32_to_cpu(resp->intval.value);
+-			if (!battmgr->usb.online)
++			if (!battmgr->usb.online) {
+ 				WRITE_ONCE(battmgr->xiaomi_bypass_last_usb_online, false);
++				WRITE_ONCE(battmgr->xiaomi_pd_budget_reset, true);
++			}
+ 			break;
+ 		case USB_VOLT_NOW:
+ 			battmgr->usb.voltage_now = le32_to_cpu(resp->intval.value);
+@@ -2909,6 +3499,9 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
+ 		WRITE_ONCE(battmgr->xiaomi_suspend_battery_active, false);
+ 		WRITE_ONCE(battmgr->xiaomi_smart_chg_active, false);
+ 		battmgr->xiaomi_smart_chg_val = 0;
++		battmgr->xiaomi_pd_recover_attempts = 0;
++		battmgr->xiaomi_pd_busy_retries = 0;
++		WRITE_ONCE(battmgr->xiaomi_pd_budget_reset, false);
+ 		if (battmgr->xiaomi_charge_behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO ||
+ 		    battmgr->info.charge_ctrl_end < XM_CHARGE_CTRL_END_MAX) {
+ 			battmgr->xiaomi_bypass_pending_reapply = true;
+@@ -2916,6 +3509,8 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
+ 			schedule_delayed_work(&battmgr->xiaomi_bypass_work,
+ 					      msecs_to_jiffies(XM_BYPASS_SYNC_RETRY_MS));
+ 		}
++		schedule_delayed_work(&battmgr->xiaomi_pd_recover_work,
++				      msecs_to_jiffies(XM_PD_RECOVER_ATTACH_DELAY_MS));
+ 		mutex_unlock(&battmgr->xiaomi_charge_lock);
+ 	}
+ }
+@@ -2931,6 +3526,7 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
+ 		WRITE_ONCE(battmgr->service_up, false);
+ 		cancel_delayed_work(&battmgr->xiaomi_keyboard_work);
+ 		cancel_delayed_work(&battmgr->xiaomi_bypass_work);
++		cancel_delayed_work(&battmgr->xiaomi_pd_recover_work);
+ 	}
+ }
+ 
+@@ -3018,6 +3614,11 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 	if (ret)
+ 		return ret;
+ 
++	ret = devm_delayed_work_autocancel(dev, &battmgr->xiaomi_pd_recover_work,
++					   qcom_battmgr_xiaomi_pd_recover_worker);
++	if (ret)
++		return ret;
++
+ 	ret = devm_work_autocancel(dev, &battmgr->enable_work,
+ 				   qcom_battmgr_enable_worker);
+ 	if (ret)
+@@ -3139,6 +3740,7 @@ static int qcom_battmgr_suspend(struct device *dev)
+ 	if (battmgr->variant != XIAOMI_BATTMGR_SM8550)
+ 		return 0;
+ 
++	cancel_delayed_work_sync(&battmgr->xiaomi_pd_recover_work);
+ 	cancel_delayed_work_sync(&battmgr->xiaomi_bypass_work);
+ 
+ 	mutex_lock(&battmgr->xiaomi_charge_lock);
+@@ -3165,6 +3767,9 @@ static int qcom_battmgr_resume(struct device *dev)
+ 
+ 	mutex_lock(&battmgr->xiaomi_charge_lock);
+ 	battmgr->xiaomi_suspended = false;
++	battmgr->xiaomi_pd_recover_attempts = 0;
++	battmgr->xiaomi_pd_busy_retries = 0;
++	WRITE_ONCE(battmgr->xiaomi_pd_budget_reset, false);
+ 	if (battmgr->xiaomi_charge_behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO ||
+ 	    battmgr->info.charge_ctrl_end < XM_CHARGE_CTRL_END_MAX) {
+ 		battmgr->xiaomi_bypass_pending_reapply = true;
+@@ -3173,6 +3778,9 @@ static int qcom_battmgr_resume(struct device *dev)
+ 			schedule_delayed_work(&battmgr->xiaomi_bypass_work,
+ 					      msecs_to_jiffies(XM_BYPASS_SYNC_RETRY_MS));
+ 	}
++	if (READ_ONCE(battmgr->service_up))
++		schedule_delayed_work(&battmgr->xiaomi_pd_recover_work,
++				      msecs_to_jiffies(XM_PD_RECOVER_ATTACH_DELAY_MS));
+ 	mutex_unlock(&battmgr->xiaomi_charge_lock);
+ 
+ 	return 0;

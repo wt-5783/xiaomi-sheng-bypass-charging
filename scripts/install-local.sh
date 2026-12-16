@@ -74,6 +74,8 @@ install -d -m 0755 "$LIB_DIR"
 for pyfile in "${REPO_ROOT}"/src/sheng_bypass_charging/*.py; do
   install -m 0644 "$pyfile" "${LIB_DIR}/$(basename "$pyfile")"
 done
+install -Dm755 "${REPO_ROOT}/scripts/udev-set-perms" \
+  "${DESTDIR}/usr/lib/xiaomi-sheng-bypass-charging/udev-set-perms"
 
 install -Dm755 "${REPO_ROOT}/bin/sheng-bypass-charging" \
   "${DESTDIR}/usr/bin/sheng-bypass-charging"

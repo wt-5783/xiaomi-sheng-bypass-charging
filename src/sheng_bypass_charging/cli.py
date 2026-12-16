@@ -19,12 +19,14 @@ from .core import (
     VERSION,
     collect_status,
     get_paths,
+    get_xiaomi_dir,
     load_config,
     load_prefs,
     parse_bracketed_enum,
     parse_limit_arg,
     read_int_optional,
     read_text_optional,
+    recover_fixed_pd_9v,
     save_config,
     set_limit,
     set_mode,
@@ -92,13 +94,23 @@ def cmd_status(args: argparse.Namespace) -> int:
         f"{format_opt(bat['temp_c'], ' C')}"
     )
     usb_state = "online" if usb["online"] else ("offline" if usb["online"] is False else "n/a")
+    contract_part = ""
+    if usb.get("voltage_max_v") is not None:
+        cmax = format_opt(usb.get("current_max_ma"), " mA")
+        contract_part = f", PD contract {usb['voltage_max_v']} V / {cmax}"
     print(
         f"USB input  : {usb_state} ({format_opt(usb['type'])}), "
         f"{format_opt(usb['voltage_v'], ' V')}, "
         f"{format_opt(usb['current_ma'], ' mA')}, "
         f"{format_opt(usb['power_w'], ' W')} "
-        f"(ICL {format_opt(usb['input_current_limit_ma'], ' mA')})"
+        f"(ICL {format_opt(usb['input_current_limit_ma'], ' mA')}{contract_part})"
     )
+    pd_info = data.get("pd", {})
+    if pd_info.get("stuck_5v"):
+        print(
+            f"PD warning : {_c('1;33', 'Fixed PD stuck at 5V/1.6A while PDO#2 supports 9V')} "
+            "(run `sheng-bypass-charging recover-pd`)"
+        )
     cfg = data["config"]
     if cfg.get("exists") and "error" not in cfg:
         print(f"Boot config: MODE={cfg['mode']} LIMIT={cfg['limit']} ({cfg['path']})")
@@ -157,6 +169,20 @@ def cmd_limit(args: argparse.Namespace) -> int:
         print("Charge limit disabled (charge_control_end_threshold=100)")
     else:
         print(f"Charge limit set to {limit}% (bypass above {limit}%, resume below {limit - 5}%)")
+    return 0
+
+
+def cmd_recover_pd(args: argparse.Namespace) -> int:
+    bat_dir, usb_dir, _ = get_paths()
+    state = recover_fixed_pd_9v(bat_dir, allow_pkexec=bool(getattr(args, "pkexec", False)))
+    vmax_uv = read_int_optional(usb_dir / "voltage_max")
+    cmax_ua = read_int_optional(usb_dir / "current_max")
+    vmax_str = f"{vmax_uv / 1_000_000.0:.1f} V" if vmax_uv is not None else "n/a"
+    cmax_str = f"{cmax_ua / 1000.0:.0f} mA" if cmax_ua is not None else "n/a"
+    if state == "already_9v":
+        print(f"Fixed PD already negotiated at {vmax_str} / {cmax_str} (no recovery needed).")
+    else:
+        print(f"Fixed PD 9V recovery complete ({state}): contract={vmax_str} / {cmax_str}")
     return 0
 
 
@@ -343,6 +369,18 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
                 "not writable without sudo/pkexec (install udev rule 90-xiaomi-sheng-bypass-charging.rules)",
             )
 
+    recover_node = get_xiaomi_dir(bat_dir) / "recover_fixed_pd_9v"
+    if recover_node.exists():
+        rstate = read_text_optional(recover_node) or "unknown"
+        access_str = "writable" if os.access(recover_node, os.W_OK) else "root-only"
+        report("OK", "Fixed-PD 9V recovery ABI", f"state={rstate} ({access_str})")
+    else:
+        report(
+            "INFO",
+            "Fixed-PD 9V recovery ABI",
+            "not present (install kernel patch 0002 to auto-recover stuck 5V Fixed PD docks)",
+        )
+
     if config_path.exists():
         try:
             cfg = load_config(config_path)
@@ -431,6 +469,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_limit.add_argument("percent", help="Target percentage (20..100) or 'off'.")
     p_limit.add_argument("--pkexec", action="store_true", help="Prompt via pkexec if sysfs is not writable.")
     p_limit.set_defaults(func=cmd_limit)
+
+    p_rec = sub.add_parser(
+        "recover-pd",
+        help="Soft-recover Fixed PD stuck at 5V/1.6A back to 9V/2A without unplugging USB/DP.",
+    )
+    p_rec.add_argument("--pkexec", action="store_true", help="Prompt via pkexec if sysfs is not writable.")
+    p_rec.set_defaults(func=cmd_recover_pd)
 
     p_run = sub.add_parser(
         "run",

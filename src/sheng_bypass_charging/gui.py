@@ -34,6 +34,7 @@ from .core import (  # noqa: E402
     get_paths,
     load_prefs,
     read_denial_theme,
+    recover_fixed_pd_9v,
     save_config,
     save_prefs,
     set_limit,
@@ -368,8 +369,12 @@ class PowerFlowCanvas(Gtk.DrawingArea):
             self._draw_bezier_rail(cr, p0_bat, p3_bat, slate, active=False, dashed=True)
 
         # Nodes
+        pd_stuck_5v = bool(st.get("pd", {}).get("stuck_5v"))
         usb_val = f"{usb_w:.1f} W" if (usb_online and usb_w is not None) else ("已接入" if usb_online else "未接电源")
-        usb_sub = f"{usb_type} · {usb_v:.1f}V" if (usb_online and usb_v is not None) else "USB-C PD / PPS"
+        if usb_online and usb_v is not None:
+            usb_sub = f"{usb_type} · {usb_v:.1f}V (降档5V)" if pd_stuck_5v else f"{usb_type} · {usb_v:.1f}V"
+        else:
+            usb_sub = "USB-C PD / PPS"
         self._draw_node(
             cr, left_x, mid_y, node_w, node_h, "usb", "USB-C 输入", usb_val, usb_sub,
             usb_flow_color if usb_online else slate, highlight=usb_online,
@@ -539,6 +544,16 @@ class BypassWindow(Adw.ApplicationWindow):
         self._unpatched_banner.connect("button-clicked", self._on_doctor_clicked)
         self._unpatched_banner.set_revealed(False)
         toolbar_view.add_top_bar(self._unpatched_banner)
+
+        # Stuck 5V Fixed-PD recovery banner (only revealed when PD downgraded to 5V/1.6A)
+        self._pd_5v_banner = Adw.Banner(
+            title="检测到 USB-C PD 降档至 5V/1.6A（支持 9V），可能导致电池补电",
+            button_label="恢复 9V PD",
+        )
+        self._pd_5v_banner.connect("button-clicked", self._on_recover_pd_clicked)
+        self._pd_5v_banner.set_revealed(False)
+        toolbar_view.add_top_bar(self._pd_5v_banner)
+        self._pd_recovering = False
 
         # Scrollable main body
         scrolled = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
@@ -937,6 +952,14 @@ class BypassWindow(Adw.ApplicationWindow):
             kernel_ok = bool(st.get("kernel_supported"))
             self._unpatched_banner.set_revealed(not kernel_ok)
 
+            pd_info = st.get("pd", {})
+            pd_stuck_5v = bool(pd_info.get("stuck_5v"))
+            self._pd_5v_banner.set_revealed(kernel_ok and pd_stuck_5v)
+            if not self._pd_recovering:
+                self._pd_5v_banner.set_button_label(
+                    "恢复 9V PD" if pd_info.get("recover_supported") else "查看自检"
+                )
+
             beh = st.get("charge_behaviour") or "auto"
             usb_online = bool(st.get("usb", {}).get("online"))
             beh_key = (beh, usb_online)
@@ -1251,6 +1274,33 @@ class BypassWindow(Adw.ApplicationWindow):
                 self._syncing_ui = False
             else:
                 self._toast("Denial 顶栏托盘与后台守护已启动" if res else "顶栏托盘已停止")
+
+        self._run_async(_work, _done)
+
+    def _on_recover_pd_clicked(self, _banner: Adw.Banner) -> None:
+        pd_info = self._last_status.get("pd", {})
+        if not pd_info.get("recover_supported"):
+            self._on_doctor_clicked()
+            return
+        if self._pd_recovering:
+            return
+        self._pd_recovering = True
+        self._pd_5v_banner.set_button_label("正在协商 9V...")
+        bat_dir, _, _ = get_paths()
+
+        def _work() -> str:
+            return recover_fixed_pd_9v(bat_dir, allow_pkexec=True)
+
+        def _done(res: str | None, err: Exception | None) -> None:
+            self._pd_recovering = False
+            if err is not None:
+                self._toast(f"9V PD 恢复失败：{err}")
+            elif res == "already_9v":
+                self._toast("当前已是 9V PD 供电，无需恢复")
+            else:
+                self._reset_smoothing()
+                self._toast("已软恢复 9V / 2A PD 供电（USB 与显示未断开）")
+            self.refresh_all()
 
         self._run_async(_work, _done)
 

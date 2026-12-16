@@ -1,6 +1,6 @@
 # Maintainer: wt-5783 <wt-5783@users.noreply.github.com>
 pkgname=xiaomi-sheng-bypass-charging
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Hardware bypass charging GUI, Denial tray, Waydroid/Droidloom auto-bypass & CLI for Xiaomi Pad 6S Pro 12.4 (sheng)"
 arch=('any')

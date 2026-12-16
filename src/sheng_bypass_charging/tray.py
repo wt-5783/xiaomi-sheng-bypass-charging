@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 from typing import Any
 
 import cairo
@@ -31,6 +32,7 @@ from .core import (  # noqa: E402
     collect_status,
     get_paths,
     load_prefs,
+    recover_fixed_pd_9v,
     save_prefs,
     send_desktop_notification,
     set_limit,
@@ -153,6 +155,7 @@ ID_LIMIT_80 = 22
 ID_LIMIT_90 = 23
 ID_LIMIT_100 = 24
 ID_AUTO_ANDROID = 30
+ID_RECOVER_PD = 35
 ID_SEP_3 = 39
 ID_OPEN_GUI = 40
 ID_QUIT = 41
@@ -439,6 +442,7 @@ class BypassTrayDaemon:
         prev_beh = self._status.get("charge_behaviour")
         prev_thr = self._status.get("charge_control_end_threshold")
         prev_pct = self._status.get("battery", {}).get("capacity_pct")
+        prev_pd_5v = bool(self._status.get("pd", {}).get("stuck_5v"))
 
         st = collect_status(bat_dir, usb_dir, config_path)
         self._status = st
@@ -457,6 +461,7 @@ class BypassTrayDaemon:
             or st.get("charge_behaviour") != prev_beh
             or st.get("charge_control_end_threshold") != prev_thr
             or cap != prev_pct
+            or bool(st.get("pd", {}).get("stuck_5v")) != prev_pd_5v
         ):
             self._menu_revision += 1
             self._emit_sni_signal("NewTitle")
@@ -716,6 +721,14 @@ class BypassTrayDaemon:
                     "toggle-state": GLib.Variant("i", 1 if auto_on else 0),
                 },
             ),
+            self._menu_item(
+                ID_RECOVER_PD,
+                {
+                    "label": GLib.Variant("s", "恢复 9V PD 供电（当前降档 5V/1.6A）"),
+                    "enabled": GLib.Variant("b", bool(st.get("pd", {}).get("recover_supported"))),
+                    "visible": GLib.Variant("b", bool(st.get("pd", {}).get("stuck_5v"))),
+                },
+            ),
             self._menu_item(ID_SEP_3, {"type": GLib.Variant("s", "separator"), "visible": GLib.Variant("b", True)}),
             self._menu_item(
                 ID_OPEN_GUI,
@@ -802,6 +815,10 @@ class BypassTrayDaemon:
             return
         invocation.return_value(None)
 
+    def _refresh_status_and_icon_idle(self) -> bool:
+        self._refresh_status_and_icon(emit=True)
+        return False
+
     def _activate_menu_id(self, item_id: int) -> None:
         bat_dir, _, _ = get_paths()
         try:
@@ -826,6 +843,23 @@ class BypassTrayDaemon:
                 new_val = not bool(prefs.get("auto_android_enabled", False))
                 save_prefs({"auto_android_enabled": new_val})
                 self._evaluate_auto_bypass()
+            elif item_id == ID_RECOVER_PD:
+                def _recover_worker() -> None:
+                    try:
+                        state = recover_fixed_pd_9v(bat_dir, allow_pkexec=True)
+                        if state == "already_9v":
+                            send_desktop_notification("USB-C PD 状态正常", "当前已是 9V PD 供电")
+                        else:
+                            send_desktop_notification(
+                                "已恢复 9V / 2A PD 供电",
+                                "已完成软重协商，未断开 USB 与外接显示",
+                            )
+                    except BypassError as exc:
+                        send_desktop_notification("9V PD 恢复失败", str(exc))
+                    GLib.idle_add(self._refresh_status_and_icon_idle)
+
+                threading.Thread(target=_recover_worker, daemon=True).start()
+                return
             elif item_id == ID_OPEN_GUI:
                 self._open_gui()
                 return

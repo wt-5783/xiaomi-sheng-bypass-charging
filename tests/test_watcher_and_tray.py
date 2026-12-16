@@ -13,7 +13,12 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from sheng_bypass_charging.core import collect_status, read_denial_theme  # noqa: E402
+from sheng_bypass_charging.core import (  # noqa: E402
+    collect_status,
+    decode_fixed_pdo,
+    is_fixed_9v_pdo,
+    read_denial_theme,
+)
 from sheng_bypass_charging.watcher import (  # noqa: E402
     AutoBypassController,
     match_auto_bypass_windows,
@@ -155,6 +160,13 @@ class WatcherTest(unittest.TestCase):
         theme = read_denial_theme()
         self.assertIn("accent_hex", theme)
 
+        # PDO decoding checks
+        self.assertEqual(decode_fixed_pdo("0002d12c"), {"voltage_mv": 9000, "current_ma": 3000})
+        self.assertTrue(is_fixed_9v_pdo("0002d12c"))
+        self.assertFalse(is_fixed_9v_pdo("0001912c"))  # 5V / 3A
+        self.assertIsNone(decode_fixed_pdo("c0000000"))  # PPS APDO
+        self.assertIsNone(decode_fixed_pdo("00000000"))
+
 
 class TrayAndMenuVariantTest(unittest.TestCase):
     def test_cairo_icon_and_dbusmenu_layout(self) -> None:
@@ -181,12 +193,16 @@ class TrayAndMenuVariantTest(unittest.TestCase):
             "charge_control_end_threshold": 80,
             "battery": {"capacity_pct": 85, "current_ma": 0.0},
             "usb": {"online": True, "power_w": 14.5},
+            "pd": {"stuck_5v": True, "recover_supported": True},
         }
         root = daemon._build_menu_root()
         reply = GLib.Variant.new_tuple(GLib.Variant("u", 1), root)
         self.assertEqual(reply.get_type_string(), "(u(ia{sv}av))")
         subtree = daemon._find_subtree(root, 20)  # ID_LIMIT_MENU
         self.assertIsNotNone(subtree)
+        rec_item = daemon._find_subtree(root, 35)  # ID_RECOVER_PD
+        self.assertIsNotNone(rec_item)
+        self.assertTrue(rec_item.get_child_value(1).lookup_value("visible", None).get_boolean())
 
 
 if __name__ == "__main__":

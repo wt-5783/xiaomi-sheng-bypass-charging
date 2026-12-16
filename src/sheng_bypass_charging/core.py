@@ -49,6 +49,38 @@ def get_paths() -> tuple[Path, Path, Path]:
     return sysfs_root / bat_name, sysfs_root / usb_name, config_path
 
 
+def get_xiaomi_dir(bat_dir: Path) -> Path:
+    override = os.environ.get("SHENG_BYPASS_CHARGING_XIAOMI_DIR")
+    if override:
+        return Path(override)
+    return bat_dir / "device" / "xiaomi"
+
+
+def decode_fixed_pdo(pdo_hex: str | None) -> dict[str, int] | None:
+    """Decode a USB-PD Fixed Supply Source PDO (8 hex digits) to voltage_mv and current_ma."""
+    if not pdo_hex:
+        return None
+    raw = pdo_hex.strip()
+    if raw.lower().startswith("0x"):
+        raw = raw[2:]
+    try:
+        val = int(raw, 16)
+    except ValueError:
+        return None
+    if val <= 0 or ((val >> 30) & 0x3) != 0:
+        return None
+    voltage_mv = ((val >> 10) & 0x3FF) * 50
+    current_ma = (val & 0x3FF) * 10
+    if voltage_mv <= 0:
+        return None
+    return {"voltage_mv": voltage_mv, "current_ma": current_ma}
+
+
+def is_fixed_9v_pdo(pdo_hex: str | None) -> bool:
+    info = decode_fixed_pdo(pdo_hex)
+    return info is not None and info["voltage_mv"] == 9000
+
+
 def get_prefs_path() -> Path:
     override = os.environ.get("SHENG_BYPASS_CHARGING_PREFS")
     if override:
@@ -189,6 +221,43 @@ def set_limit(bat_dir: Path, limit: int, *, allow_pkexec: bool = False) -> None:
         run_pkexec_cli(["limit", str(limit)])
 
 
+def recover_fixed_pd_9v(bat_dir: Path, *, allow_pkexec: bool = False) -> str:
+    """Trigger in-kernel RAM-only Fixed-PD 5V -> 9V contract renegotiation."""
+    node = get_xiaomi_dir(bat_dir) / "recover_fixed_pd_9v"
+    if not node.exists():
+        raise BypassError(
+            f"sysfs node not found: {node}\n"
+            "当前加载的 qcom_battmgr 模块不包含 Fixed-PD 9V 恢复补丁（0002），请先编译并安装最新模块。"
+        )
+    try:
+        node.write_text("1\n", encoding="utf-8")
+    except PermissionError as exc:
+        if allow_pkexec:
+            run_pkexec_cli(["recover-pd"])
+            return read_text_optional(node) or "recovered"
+        raise BypassError(
+            f"permission denied writing {node}.\n"
+            "请加 `--pkexec` / `sudo`，或更新并重载 udev 规则 `90-xiaomi-sheng-bypass-charging.rules`。"
+        ) from exc
+    except OSError as exc:
+        if exc.errno == errno.EOPNOTSUPP:
+            raise BypassError(
+                "当前电源并非卡在 5V 的 9V Fixed PD 扩展坞/充电器，无需重协商。"
+            ) from exc
+        if exc.errno == errno.EBUSY:
+            raise BypassError(
+                "小米 PD 握手认证进行中（verify_process=1），请等待 3 秒后重试。"
+            ) from exc
+        if exc.errno == errno.ETIMEDOUT:
+            raise BypassError(
+                "已向 ADSP 下发 9V PD 重协商，但合约仍停留在 5V（请检查线材或扩展坞 PD 供电口）。"
+            ) from exc
+        if exc.errno == errno.EAGAIN:
+            raise BypassError("ADSP 电池管理服务暂未就绪，请稍后重试。") from exc
+        raise BypassError(f"触发 9V PD 恢复失败 ({node}): {exc}") from exc
+    return read_text_optional(node) or "recovered"
+
+
 def load_config(config_path: Path) -> dict[str, Any]:
     cfg: dict[str, Any] = {"mode": "auto", "limit": LIMIT_MAX, "exists": False}
     if not config_path.exists():
@@ -304,6 +373,7 @@ def compute_verdict_details(
     bat_capacity: int | None,
     bat_current_ma: float | None,
     usb_online: bool | None,
+    pd_stuck_5v: bool = False,
 ) -> dict[str, str]:
     if not kernel_supported:
         return {
@@ -361,6 +431,13 @@ def compute_verdict_details(
                 "detail_zh": f"电量已达 {end_threshold}% 上限，USB 直供整机（低于 {max(LIMIT_MIN - 5, end_threshold - 5)}% 回充）",
             }
         if bat_current_ma < -60.0:
+            if pd_stuck_5v:
+                return {
+                    "code": "SUPPLEMENTING",
+                    "verdict": "SUPPLEMENTING (Fixed PD stuck at 5V/1.6A; 9V PDO2 available)",
+                    "label_zh": "PD 降档 5V · 电池补电中",
+                    "detail_zh": "Fixed PD 卡在 5V/1.6A（支持 9V），触发 4.6V AICL 限流；可点击「恢复 9V PD」软重协商",
+                }
             return {
                 "code": "SUPPLEMENTING",
                 "verdict": "SUPPLEMENTING (bypass active, load exceeds USB input)",
@@ -395,6 +472,13 @@ def compute_verdict_details(
             "label_zh": "USB 直供待机",
             "detail_zh": "当前电池电流接近 0 mA",
         }
+    if pd_stuck_5v:
+        return {
+            "code": "DISCHARGING_USB",
+            "verdict": "DISCHARGING (Fixed PD stuck at 5V/1.6A; 9V PDO2 available)",
+            "label_zh": "PD 降档 5V · 供电不足",
+            "detail_zh": "Fixed PD 卡在 5V/1.6A（支持 9V），触发 AICL 限流导致电池补电；可点击「恢复 9V PD」软重协商",
+        }
     return {
         "code": "DISCHARGING_USB",
         "verdict": "DISCHARGING (USB connected, load exceeds USB input)",
@@ -420,8 +504,30 @@ def collect_status(bat_dir: Path, usb_dir: Path, config_path: Path) -> dict[str,
     usb_online = read_int_optional(usb_dir / "online")
     usb_curr_ua = read_int_optional(usb_dir / "current_now")
     usb_volt_uv = read_int_optional(usb_dir / "voltage_now")
+    usb_vmax_uv = read_int_optional(usb_dir / "voltage_max")
+    usb_cmax_ua = read_int_optional(usb_dir / "current_max")
     usb_icl_ua = read_int_optional(usb_dir / "input_current_limit")
     usb_type_active, _ = parse_bracketed_enum(read_text_optional(usb_dir / "usb_type"))
+
+    xm_dir = get_xiaomi_dir(bat_dir)
+    xm_real_type = read_text_optional(xm_dir / "real_type")
+    xm_pdo2 = read_text_optional(xm_dir / "pdo2")
+    xm_pd_verifed = read_int_optional(xm_dir / "pd_verifed")
+    xm_fastchg_mode = read_int_optional(xm_dir / "fastchg_mode")
+    xm_verify_process = read_int_optional(xm_dir / "verify_process")
+    recover_node = xm_dir / "recover_fixed_pd_9v"
+    pdo2_info = decode_fixed_pdo(xm_pdo2)
+    eff_pd_type = xm_real_type or usb_type_active
+    pd_stuck_5v = bool(
+        usb_online
+        and eff_pd_type == "PD"
+        and usb_vmax_uv is not None
+        and 0 < usb_vmax_uv <= 5_000_000
+        and pdo2_info is not None
+        and pdo2_info["voltage_mv"] == 9000
+        and xm_pd_verifed in (None, 0)
+        and xm_fastchg_mode in (None, 0)
+    )
 
     bat_curr_ma = round(bat_curr_ua / 1000.0, 1) if bat_curr_ua is not None else None
     bat_volt_v = round(bat_volt_uv / 1_000_000.0, 3) if bat_volt_uv is not None else None
@@ -434,6 +540,8 @@ def collect_status(bat_dir: Path, usb_dir: Path, config_path: Path) -> dict[str,
 
     usb_curr_ma = round(usb_curr_ua / 1000.0, 1) if usb_curr_ua is not None else None
     usb_volt_v = round(usb_volt_uv / 1_000_000.0, 3) if usb_volt_uv is not None else None
+    usb_vmax_v = round(usb_vmax_uv / 1_000_000.0, 1) if usb_vmax_uv is not None else None
+    usb_cmax_ma = round(usb_cmax_ua / 1000.0, 1) if usb_cmax_ua is not None else None
     usb_icl_ma = round(usb_icl_ua / 1000.0, 1) if usb_icl_ua is not None else None
     usb_power_w = (
         round((usb_curr_ua * usb_volt_uv) / 1e12, 2)
@@ -450,6 +558,7 @@ def collect_status(bat_dir: Path, usb_dir: Path, config_path: Path) -> dict[str,
         bat_capacity=bat_cap,
         bat_current_ma=bat_curr_ma,
         usb_online=bool(usb_online) if usb_online is not None else None,
+        pd_stuck_5v=pd_stuck_5v,
     )
 
     try:
@@ -485,9 +594,22 @@ def collect_status(bat_dir: Path, usb_dir: Path, config_path: Path) -> dict[str,
             "online": bool(usb_online) if usb_online is not None else None,
             "type": usb_type_active,
             "voltage_v": usb_volt_v,
+            "voltage_max_v": usb_vmax_v,
             "current_ma": usb_curr_ma,
+            "current_max_ma": usb_cmax_ma,
             "power_w": usb_power_w,
             "input_current_limit_ma": usb_icl_ma,
+        },
+        "pd": {
+            "real_type": xm_real_type,
+            "pdo2_hex": xm_pdo2,
+            "pdo2_fixed_mv": pdo2_info["voltage_mv"] if pdo2_info else None,
+            "pdo2_fixed_ma": pdo2_info["current_ma"] if pdo2_info else None,
+            "stuck_5v": pd_stuck_5v,
+            "verify_process": xm_verify_process,
+            "recover_supported": recover_node.exists(),
+            "recover_writable": recover_node.exists() and os.access(recover_node, os.W_OK),
+            "recover_state": read_text_optional(recover_node) if recover_node.exists() else None,
         },
         "config": {
             "path": str(config_path),

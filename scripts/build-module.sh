@@ -7,7 +7,7 @@ set -euo pipefail
 # zero changes to --ksrc).
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PATCH_FILE="${REPO_ROOT}/kernel/0001-power-supply-qcom_battmgr-xiaomi-sm8550-bypass-charging-and-threshold.patch"
+PATCH_DIR="${REPO_ROOT}/kernel"
 OUT_DIR="${REPO_ROOT}/build"
 
 KSRC=""
@@ -65,8 +65,11 @@ if [[ ! -f "$ORIG_C" ]]; then
   echo "Error: not found: $ORIG_C" >&2
   exit 1
 fi
-if [[ ! -f "$PATCH_FILE" ]]; then
-  echo "Error: patch file not found: $PATCH_FILE" >&2
+shopt -s nullglob
+PATCH_FILES=("${PATCH_DIR}"/[0-9][0-9][0-9][0-9]-*.patch)
+shopt -u nullglob
+if [[ ${#PATCH_FILES[@]} -eq 0 ]]; then
+  echo "Error: no kernel patch files found in ${PATCH_DIR}" >&2
   exit 1
 fi
 
@@ -140,10 +143,13 @@ MODDIR="${TMPDIR}/mod"
 mkdir -p "${MODDIR}/drivers/power/supply"
 cp "$ORIG_C" "${MODDIR}/drivers/power/supply/qcom_battmgr.c"
 
-echo "==> Applying kernel patch in temporary workspace..."
+echo "==> Applying ${#PATCH_FILES[@]} kernel patch(es) in temporary workspace..."
 (
   cd "$MODDIR"
-  patch -p1 --batch --forward < "$PATCH_FILE"
+  for pfile in "${PATCH_FILES[@]}"; do
+    echo "    -> $(basename "$pfile")"
+    patch -p1 --batch --forward < "$pfile"
+  done
 )
 
 mv "${MODDIR}/drivers/power/supply/qcom_battmgr.c" "${MODDIR}/qcom_battmgr.c"

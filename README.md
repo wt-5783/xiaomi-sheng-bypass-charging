@@ -17,6 +17,7 @@ Hardware bypass charging (`charge_behaviour`), SOC charge limiting (`charge_cont
 |---|---|---|---|
 | **即时硬件旁路供电** | `0xdb` (`XM_BATT_CHARGING_SUSPEND_BATTERY`, `project == 8`) | `SmartchgVoterClient` 投 `fcc_0 = 0 mA`、保持 `iusb0_tot` 开放、写 PM8550B SPMI `0x2646 bit 0 = 0`（关闭充电路径，USB 经 Buck 直供 `VPH_PWR`，电池电流归零） | `charge_behaviour` = `inhibit-charge` / `inhibit-charge-awake` |
 | **电量上限旁路（电池保护）** | `0x70` (`XM_BATT_SMART_CHG`)，编码 `(SOC << 16) \| 0x3`，退出写 `0x2` | 达到目标电量后通过同一 `fcc_0 = 0` + `0x2646 = 0` 路径切入硬件旁路（固件内置 5% 迟滞） | `charge_control_end_threshold` (`20..100`) |
+| **Fixed PD 5V 降档自动恢复 9V** | `0x18` (`XM_BATT_PD_VERIFED = 0`) + `0x13` (`XM_BATT_VDM_CMD_REMOVE_COMPENSATION = 0`) 两阶段恢复 | 绕过 ADSP `icm_ncp_stby` 98% SOC / 停充死锁、`icm_scp_inov_main` 漏重试缺陷以及 `pe_vdm_cust_cmd_ack_init` 状态 152（非小米扩展坞回显单对象 VDM 导致的 PD Policy Engine 死锁），在不拔线、不断 VBUS/USB/DP 的前提下 50 ms 解锁 PE 并将卡在 `5V/1.6A` 的 Fixed PD 扩展坞恢复至 `9V/2A` | 内核自动守护 + `xiaomi/recover_fixed_pd_9v` / `recover-pd` |
 
 > **安全设计说明**
 > - **不暴露 `force-discharge`**：ADSP `0x2a` (`INPUT_SUSPEND`) 会切断 USBIN 强行消耗电池，并非旁路供电，本补丁刻意禁止该模式。
@@ -50,7 +51,8 @@ Hardware bypass charging (`charge_behaviour`), SOC charge limiting (`charge_cont
 ```text
 xiaomi-sheng-bypass-charging/
 ├── kernel/
-│   └── 0001-power-supply-qcom_battmgr-xiaomi-sm8550-bypass-charging-and-threshold.patch
+│   ├── 0001-power-supply-qcom_battmgr-xiaomi-sm8550-bypass-charging-and-threshold.patch
+│   └── 0002-power-supply-qcom_battmgr-xiaomi-sm8550-fixed-pd-9v-recovery.patch
 ├── src/sheng_bypass_charging/
 │   ├── core.py                               # sysfs 控制、遥测判定、pkexec 提权与 Denial 主题读取
 │   ├── watcher.py                            # Wayland ext-foreign-toplevel + Waydroid/Droidloom 自动旁路引擎
@@ -76,7 +78,8 @@ xiaomi-sheng-bypass-charging/
 ├── scripts/
 │   ├── build-module.sh                       # 单模块编译 qcom_battmgr.ko（不污染内核源码）
 │   ├── install-module-updates.sh             # 安装/卸载到 updates/ 并支持 --reload 热重载
-│   └── install-local.sh                      # 安装/卸载 CLI、GUI、托盘、Polkit、udev 与桌面入口
+│   ├── install-local.sh                      # 安装/卸载 CLI、GUI、托盘、Polkit、udev 与桌面入口
+│   └── udev-set-perms                        # udev 权限辅助脚本（wheel/sudo/plugdev 免 sudo 控制）
 ├── packaging/
 │   ├── deb/                                  # Debian / debian-sheng 打包脚本（兼容 archlinux-sheng deb2pkg.sh）
 │   └── arch/PKGBUILD                         # Arch Linux ARM 原生 PKGBUILD
@@ -136,6 +139,7 @@ sheng-bypass-charging off                  # 关闭旁路，恢复正常充电�
 sheng-bypass-charging toggle               # 快捷切换
 sheng-bypass-charging limit 80             # 80% 停充转旁路（75% 以下回充）
 sheng-bypass-charging limit off            # 取消充电上限
+sheng-bypass-charging recover-pd           # 软恢复卡在 5V/1.6A 的 Fixed PD 至 9V/2A（不断 USB/DP）
 sheng-bypass-charging run -- <cmd...>      # 运行高负载/Steam 游戏期间自动旁路，退出还原
 sheng-bypass-charging persist --pkexec --limit 80 --mode auto
 sheng-bypass-charging gui                  # 启动图形控制中心
@@ -149,12 +153,13 @@ sheng-bypass-charging doctor               # 完整自检
 - **合入 `ianchb/sm8550-mainline`**：
   ```bash
   git -C /path/to/sm8550-mainline am \
-    /path/to/xiaomi-sheng-bypass-charging/kernel/0001-power-supply-qcom_battmgr-xiaomi-sm8550-bypass-charging-and-threshold.patch
+    /path/to/xiaomi-sheng-bypass-charging/kernel/0001-power-supply-qcom_battmgr-xiaomi-sm8550-bypass-charging-and-threshold.patch \
+    /path/to/xiaomi-sheng-bypass-charging/kernel/0002-power-supply-qcom_battmgr-xiaomi-sm8550-fixed-pd-9v-recovery.patch
   ```
 - **打包 `.deb`**（适用于 `debian-sheng` 与 `code002-2/archlinux-sheng` 的 `deb2pkg.sh`）：
   ```bash
   ./packaging/deb/build-deb.sh
-  # 输出 dist/xiaomi-sheng-bypass-charging_0.2.0-1_all.deb
+  # 输出 dist/xiaomi-sheng-bypass-charging_0.3.0-1_all.deb
   ```
 - **Arch Linux ARM 原生打包**：
   ```bash

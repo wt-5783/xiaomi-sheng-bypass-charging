@@ -24,8 +24,10 @@ class ShengBypassCLITest(unittest.TestCase):
         self.sysfs = self.root / "sysfs"
         self.bat = self.sysfs / "qcom-battmgr-bat"
         self.usb = self.sysfs / "qcom-battmgr-usb"
+        self.xm = self.root / "xiaomi"
         self.bat.mkdir(parents=True)
         self.usb.mkdir(parents=True)
+        self.xm.mkdir(parents=True)
         self.cfg = self.root / "etc" / "xiaomi-sheng-bypass-charging.conf"
 
         # Default mocked patched-kernel state: 85% SOC, USB PD online, charging
@@ -40,8 +42,17 @@ class ShengBypassCLITest(unittest.TestCase):
         self._write(self.usb / "online", "1\n")
         self._write(self.usb / "usb_type", "Unknown SDP DCP CDP ACA C [PD_PPS] BrickID\n")
         self._write(self.usb / "voltage_now", "9000000\n")
+        self._write(self.usb / "voltage_max", "9000000\n")
         self._write(self.usb / "current_now", "1800000\n")
+        self._write(self.usb / "current_max", "2000000\n")
         self._write(self.usb / "input_current_limit", "2800000\n")
+
+        self._write(self.xm / "real_type", "PD_PPS\n")
+        self._write(self.xm / "pdo2", "0002d12c\n")
+        self._write(self.xm / "pd_verifed", "0\n")
+        self._write(self.xm / "fastchg_mode", "0\n")
+        self._write(self.xm / "verify_process", "0\n")
+        self._write(self.xm / "recover_fixed_pd_9v", "idle\n")
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -54,6 +65,7 @@ class ShengBypassCLITest(unittest.TestCase):
     def run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env["SHENG_BYPASS_CHARGING_SYSFS_ROOT"] = str(self.sysfs)
+        env["SHENG_BYPASS_CHARGING_XIAOMI_DIR"] = str(self.xm)
         env["SHENG_BYPASS_CHARGING_CONFIG"] = str(self.cfg)
         return subprocess.run(
             [sys.executable, str(CLI_PATH), *args],
@@ -212,6 +224,50 @@ class ShengBypassCLITest(unittest.TestCase):
         # apply-config --ignore-missing exits cleanly for systemd on unpatched kernels
         res_apply = self.run_cli("apply-config", "--ignore-missing")
         self.assertEqual(res_apply.returncode, 0)
+
+    def test_stuck_5v_fixed_pd_detection_and_recover_pd(self) -> None:
+        # Simulate CM840 dock stuck at 5V / 1.6A with 9V/3A PDO#2 at 100% SOC + limit 95
+        self._write(self.bat / "capacity", "100\n")
+        self._write(self.bat / "charge_control_end_threshold", "95\n")
+        self._write(self.bat / "status", "Not charging\n")
+        self._write(self.bat / "current_now", "-550000\n")
+        self._write(self.usb / "usb_type", "Unknown SDP DCP CDP ACA C [PD] PD_DRP PD_PPS BrickID\n")
+        self._write(self.usb / "voltage_now", "4615000\n")
+        self._write(self.usb / "voltage_max", "5000000\n")
+        self._write(self.usb / "current_max", "1600000\n")
+        self._write(self.xm / "real_type", "PD\n")
+        self._write(self.xm / "pdo2", "0002d12c\n")
+
+        res = self.run_cli("status", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertTrue(data["pd"]["stuck_5v"])
+        self.assertEqual(data["pd"]["pdo2_fixed_mv"], 9000)
+        self.assertEqual(data["pd"]["pdo2_fixed_ma"], 3000)
+        self.assertEqual(data["verdict_code"], "SUPPLEMENTING")
+        self.assertIn("5V", data["verdict_label_zh"])
+
+        res_txt = self.run_cli("status")
+        self.assertEqual(res_txt.returncode, 0, res_txt.stderr)
+        self.assertIn("PD warning", res_txt.stdout)
+
+        # Trigger recover-pd and verify sysfs node was written with "1"
+        res_rec = self.run_cli("recover-pd")
+        self.assertEqual(res_rec.returncode, 0, res_rec.stderr)
+        self.assertEqual((self.xm / "recover_fixed_pd_9v").read_text().strip(), "1")
+
+        # Once negotiated to 9V (or PPS / pd_verifed=1), stuck_5v must be False
+        self._write(self.usb / "voltage_max", "9000000\n")
+        data_9v = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertFalse(data_9v["pd"]["stuck_5v"])
+
+        self._write(self.usb / "voltage_max", "5000000\n")
+        self._write(self.xm / "real_type", "PD_PPS\n")
+        self.assertFalse(json.loads(self.run_cli("status", "--json").stdout)["pd"]["stuck_5v"])
+
+        self._write(self.xm / "real_type", "PD\n")
+        self._write(self.xm / "pd_verifed", "1\n")
+        self.assertFalse(json.loads(self.run_cli("status", "--json").stdout)["pd"]["stuck_5v"])
 
 
 if __name__ == "__main__":
