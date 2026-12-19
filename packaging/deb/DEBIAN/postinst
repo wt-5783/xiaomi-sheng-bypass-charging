@@ -2,6 +2,15 @@
 set -e
 
 if [ "$1" = "configure" ]; then
+    if [ -f /etc/xiaomi-sheng-bypass-charging.conf ]; then
+        for grp in wheel sudo plugdev; do
+            if getent group "$grp" >/dev/null 2>&1; then
+                chgrp "$grp" /etc/xiaomi-sheng-bypass-charging.conf >/dev/null 2>&1 || true
+                chmod 0664 /etc/xiaomi-sheng-bypass-charging.conf >/dev/null 2>&1 || true
+                break
+            fi
+        done
+    fi
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload >/dev/null 2>&1 || true
         systemctl enable xiaomi-sheng-bypass-charging-module.service >/dev/null 2>&1 || true

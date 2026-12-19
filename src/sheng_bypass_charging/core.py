@@ -34,6 +34,9 @@ DEFAULT_PREFS: dict[str, Any] = {
     "only_when_usb_online": True,
     "notify_on_switch": True,
     "preferred_bypass_mode": "inhibit-charge",
+    "remember_state": True,
+    "saved_mode": "",
+    "saved_limit": 0,
 }
 
 
@@ -302,7 +305,8 @@ def save_config(config_path: Path, mode: str, limit: int, *, allow_pkexec: bool 
         f"LIMIT={limit}\n"
     )
     try:
-        config_path.parent.mkdir(parents=True, exist_ok=True)
+        if not config_path.parent.exists():
+            config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(content, encoding="utf-8")
     except PermissionError as exc:
         if allow_pkexec and str(config_path) == DEFAULT_CONFIG_PATH:
@@ -333,6 +337,10 @@ def load_prefs(prefs_path: Path | None = None) -> dict[str, Any]:
                 prefs["preferred_bypass_mode"] = "inhibit-charge"
             if prefs["auto_android_scope"] not in ("all_android", "selected"):
                 prefs["auto_android_scope"] = "all_android"
+            if prefs["saved_mode"] not in ("", *VALID_MODES):
+                prefs["saved_mode"] = ""
+            if not (prefs["saved_limit"] == 0 or LIMIT_MIN <= prefs["saved_limit"] <= LIMIT_MAX):
+                prefs["saved_limit"] = 0
             prefs["auto_apps"] = [str(x) for x in prefs.get("auto_apps", []) if str(x).strip()]
     except (OSError, json.JSONDecodeError):
         pass
@@ -347,6 +355,133 @@ def save_prefs(prefs: dict[str, Any], prefs_path: Path | None = None) -> None:
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+def remember_charge_state(
+    bat_dir: Path,
+    config_path: Path,
+    *,
+    mode: str | None = None,
+    limit: int | None = None,
+    prefs_path: Path | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Persist user-chosen mode/limit so reboots automatically restore them.
+
+    Writes user prefs first, then silently updates `/etc/xiaomi-sheng-bypass-charging.conf`
+    (group-writable 0664 root:<group> without prompting pkexec). If the system config is
+    read-only, user prefs remain as a login-time fallback for the tray daemon.
+    """
+    prefs = load_prefs(prefs_path)
+    if not force and not prefs.get("remember_state", True):
+        return {"saved_config": False, "saved_prefs": False, "skipped": True}
+
+    try:
+        existing_cfg = load_config(config_path)
+    except BypassError:
+        existing_cfg = {"mode": "auto", "limit": LIMIT_MAX, "exists": False}
+
+    final_mode = mode
+    if final_mode not in VALID_MODES:
+        live_mode, _ = parse_bracketed_enum(read_text_optional(bat_dir / "charge_behaviour"))
+        if live_mode in VALID_MODES:
+            final_mode = live_mode
+        elif existing_cfg.get("mode") in VALID_MODES:
+            final_mode = str(existing_cfg["mode"])
+        else:
+            final_mode = "auto"
+
+    final_limit = limit
+    if not (isinstance(final_limit, int) and LIMIT_MIN <= final_limit <= LIMIT_MAX):
+        live_thr = read_int_optional(bat_dir / "charge_control_end_threshold")
+        if isinstance(live_thr, int) and LIMIT_MIN <= live_thr <= LIMIT_MAX:
+            final_limit = live_thr
+        elif isinstance(existing_cfg.get("limit"), int) and LIMIT_MIN <= existing_cfg["limit"] <= LIMIT_MAX:
+            final_limit = int(existing_cfg["limit"])
+        else:
+            final_limit = LIMIT_MAX
+
+    pref_updates: dict[str, Any] = {
+        "saved_mode": final_mode,
+        "saved_limit": final_limit,
+    }
+    if final_mode in ("inhibit-charge", "inhibit-charge-awake"):
+        pref_updates["preferred_bypass_mode"] = final_mode
+
+    saved_prefs = False
+    try:
+        save_prefs(pref_updates, prefs_path)
+        saved_prefs = True
+    except OSError:
+        saved_prefs = False
+
+    saved_config = False
+    try:
+        save_config(config_path, final_mode, final_limit, allow_pkexec=False)
+        saved_config = True
+    except BypassError:
+        saved_config = False
+
+    return {
+        "mode": final_mode,
+        "limit": final_limit,
+        "saved_config": saved_config,
+        "saved_prefs": saved_prefs,
+        "skipped": False,
+    }
+
+
+def restore_remembered_state_if_needed(
+    bat_dir: Path,
+    config_path: Path,
+    *,
+    prefs_path: Path | None = None,
+) -> bool:
+    """Login-time fallback: restore saved user prefs if system config wasn't writable."""
+    beh_path = bat_dir / "charge_behaviour"
+    if not beh_path.exists():
+        return False
+
+    p_path = prefs_path or get_prefs_path()
+    if not p_path.exists():
+        return False
+
+    prefs = load_prefs(p_path)
+    if not prefs.get("remember_state", True):
+        return False
+
+    saved_mode = str(prefs.get("saved_mode") or "")
+    saved_limit = int(prefs.get("saved_limit") or 0)
+    if saved_mode not in VALID_MODES and not (LIMIT_MIN <= saved_limit <= LIMIT_MAX):
+        return False
+
+    # Only override boot config when user prefs are strictly newer than system config
+    # (i.e. system config was read-only when the user last changed settings).
+    if config_path.exists():
+        try:
+            if p_path.stat().st_mtime <= config_path.stat().st_mtime + 0.5:
+                return False
+        except OSError:
+            pass
+
+    applied = False
+    live_thr = read_int_optional(bat_dir / "charge_control_end_threshold")
+    if LIMIT_MIN <= saved_limit <= LIMIT_MAX and live_thr != saved_limit:
+        try:
+            set_limit(bat_dir, saved_limit, allow_pkexec=False)
+            applied = True
+        except BypassError:
+            pass
+
+    live_mode, _ = parse_bracketed_enum(read_text_optional(beh_path))
+    if saved_mode in VALID_MODES and live_mode != saved_mode:
+        try:
+            set_mode(bat_dir, saved_mode, allow_pkexec=False)
+            applied = True
+        except BypassError:
+            pass
+
+    return applied
 
 
 def wait_for_sysfs(beh_path: Path, timeout_sec: float) -> None:

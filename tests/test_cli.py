@@ -67,6 +67,7 @@ class ShengBypassCLITest(unittest.TestCase):
         env["SHENG_BYPASS_CHARGING_SYSFS_ROOT"] = str(self.sysfs)
         env["SHENG_BYPASS_CHARGING_XIAOMI_DIR"] = str(self.xm)
         env["SHENG_BYPASS_CHARGING_CONFIG"] = str(self.cfg)
+        env["SHENG_BYPASS_CHARGING_PREFS"] = str(self.root / "prefs.json")
         return subprocess.run(
             [sys.executable, str(CLI_PATH), *args],
             env=env,
@@ -165,6 +166,7 @@ class ShengBypassCLITest(unittest.TestCase):
         env = os.environ.copy()
         env["SHENG_BYPASS_CHARGING_SYSFS_ROOT"] = str(self.sysfs)
         env["SHENG_BYPASS_CHARGING_CONFIG"] = str(self.cfg)
+        env["SHENG_BYPASS_CHARGING_PREFS"] = str(self.root / "prefs.json")
         with subprocess.Popen(
             [sys.executable, str(CLI_PATH), "run", "--", sys.executable, "-c", "import time; time.sleep(30)"],
             env=env,
@@ -268,6 +270,37 @@ class ShengBypassCLITest(unittest.TestCase):
         self._write(self.xm / "real_type", "PD\n")
         self._write(self.xm / "pd_verifed", "1\n")
         self.assertFalse(json.loads(self.run_cli("status", "--json").stdout)["pd"]["stuck_5v"])
+
+    def test_auto_remember_across_reboot_and_temporary_flag(self) -> None:
+        # User sets 95% charge cap and switches to awake bypass -> auto-saved to boot config
+        res1 = self.run_cli("limit", "95")
+        self.assertEqual(res1.returncode, 0, res1.stderr)
+        self.assertTrue(self.cfg.exists())
+        self.assertIn("LIMIT=95", self.cfg.read_text(encoding="utf-8"))
+
+        res2 = self.run_cli("on", "--awake")
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        cfg_txt = self.cfg.read_text(encoding="utf-8")
+        self.assertIn("MODE=inhibit-charge-awake", cfg_txt)
+        self.assertIn("LIMIT=95", cfg_txt)
+
+        # --temporary and `run` must NOT overwrite the remembered boot config
+        res_tmp = self.run_cli("limit", "80", "--temporary")
+        self.assertEqual(res_tmp.returncode, 0, res_tmp.stderr)
+        self.assertEqual((self.bat / "charge_control_end_threshold").read_text().strip(), "80")
+        self.assertIn("LIMIT=95", self.cfg.read_text(encoding="utf-8"))
+
+        res_run = self.run_cli("run", "--", sys.executable, "-c", "pass")
+        self.assertEqual(res_run.returncode, 0, res_run.stderr)
+        self.assertIn("MODE=inhibit-charge-awake", self.cfg.read_text(encoding="utf-8"))
+
+        # Simulate reboot (sysfs resets to defaults auto / 100) -> apply-config restores 95% + awake
+        self._write(self.bat / "charge_behaviour", "[auto] inhibit-charge inhibit-charge-awake\n")
+        self._write(self.bat / "charge_control_end_threshold", "100\n")
+        res_boot = self.run_cli("apply-config", "--wait", "1")
+        self.assertEqual(res_boot.returncode, 0, res_boot.stderr)
+        self.assertEqual((self.bat / "charge_control_end_threshold").read_text().strip(), "95")
+        self.assertEqual((self.bat / "charge_behaviour").read_text().strip(), "inhibit-charge-awake")
 
 
 if __name__ == "__main__":

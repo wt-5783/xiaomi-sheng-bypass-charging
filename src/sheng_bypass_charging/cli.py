@@ -27,7 +27,9 @@ from .core import (
     read_int_optional,
     read_text_optional,
     recover_fixed_pd_9v,
+    remember_charge_state,
     save_config,
+    save_prefs,
     set_limit,
     set_mode,
     wait_for_sysfs,
@@ -130,22 +132,26 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_on(args: argparse.Namespace) -> int:
-    bat_dir, _, _ = get_paths()
+    bat_dir, _, config_path = get_paths()
     mode = "inhibit-charge-awake" if args.awake else "inhibit-charge"
     set_mode(bat_dir, mode, allow_pkexec=bool(getattr(args, "pkexec", False)))
+    if not getattr(args, "temporary", False):
+        remember_charge_state(bat_dir, config_path, mode=mode)
     print(f"Bypass enabled: charge_behaviour={mode}")
     return 0
 
 
 def cmd_off(args: argparse.Namespace) -> int:
-    bat_dir, _, _ = get_paths()
+    bat_dir, _, config_path = get_paths()
     set_mode(bat_dir, "auto", allow_pkexec=bool(getattr(args, "pkexec", False)))
+    if not getattr(args, "temporary", False):
+        remember_charge_state(bat_dir, config_path, mode="auto")
     print("Bypass disabled: charge_behaviour=auto")
     return 0
 
 
 def cmd_toggle(args: argparse.Namespace) -> int:
-    bat_dir, _, _ = get_paths()
+    bat_dir, _, config_path = get_paths()
     beh_path = bat_dir / "charge_behaviour"
     if not beh_path.exists():
         raise BypassError(
@@ -157,14 +163,18 @@ def cmd_toggle(args: argparse.Namespace) -> int:
     else:
         target = "auto"
     set_mode(bat_dir, target, allow_pkexec=bool(getattr(args, "pkexec", False)))
+    if not getattr(args, "temporary", False):
+        remember_charge_state(bat_dir, config_path, mode=target)
     print(f"charge_behaviour={target}")
     return 0
 
 
 def cmd_limit(args: argparse.Namespace) -> int:
-    bat_dir, _, _ = get_paths()
+    bat_dir, _, config_path = get_paths()
     limit = parse_limit_arg(args.percent)
     set_limit(bat_dir, limit, allow_pkexec=bool(getattr(args, "pkexec", False)))
+    if not getattr(args, "temporary", False):
+        remember_charge_state(bat_dir, config_path, limit=limit)
     if limit == LIMIT_MAX:
         print("Charge limit disabled (charge_control_end_threshold=100)")
     else:
@@ -258,6 +268,10 @@ def cmd_persist(args: argparse.Namespace) -> int:
     allow_pkexec = bool(getattr(args, "pkexec", False))
 
     save_config(config_path, mode, limit, allow_pkexec=allow_pkexec)
+    try:
+        save_prefs({"saved_mode": mode, "saved_limit": limit})
+    except OSError:
+        pass
     print(f"Saved {config_path}: MODE={mode} LIMIT={limit}")
 
     if not args.no_apply and (bat_dir / "charge_behaviour").exists():
@@ -446,10 +460,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Use inhibit-charge-awake (bypass while awake, allow charging during suspend).",
     )
+    p_on.add_argument("--temporary", action="store_true", help="Do not save this change across reboots.")
     p_on.add_argument("--pkexec", action="store_true", help="Prompt via pkexec if sysfs is not writable.")
     p_on.set_defaults(func=cmd_on)
 
     p_off = sub.add_parser("off", help="Disable bypass charging and return to normal charging (auto).")
+    p_off.add_argument("--temporary", action="store_true", help="Do not save this change across reboots.")
     p_off.add_argument("--pkexec", action="store_true", help="Prompt via pkexec if sysfs is not writable.")
     p_off.set_defaults(func=cmd_off)
 
@@ -459,6 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="When enabling, use inhibit-charge-awake instead of inhibit-charge.",
     )
+    p_toggle.add_argument("--temporary", action="store_true", help="Do not save this change across reboots.")
     p_toggle.add_argument("--pkexec", action="store_true", help="Prompt via pkexec if sysfs is not writable.")
     p_toggle.set_defaults(func=cmd_toggle)
 
@@ -467,6 +484,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Set SOC charge cap (20..99, 5%% hysteresis) or 'off'/100 to disable.",
     )
     p_limit.add_argument("percent", help="Target percentage (20..100) or 'off'.")
+    p_limit.add_argument("--temporary", action="store_true", help="Do not save this change across reboots.")
     p_limit.add_argument("--pkexec", action="store_true", help="Prompt via pkexec if sysfs is not writable.")
     p_limit.set_defaults(func=cmd_limit)
 

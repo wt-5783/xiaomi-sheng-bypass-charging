@@ -1,6 +1,6 @@
 [Unit]
 Description=Apply Xiaomi Pad 6S Pro (sheng) bypass charging & charge limit defaults
-After=sys-class-power_supply-qcom\x2dbattmgr\x2dbat.device local-fs.target
+After=xiaomi-sheng-bypass-charging-module.service sys-class-power_supply-qcom\x2dbattmgr\x2dbat.device local-fs.target
 Wants=local-fs.target
 
 [Service]

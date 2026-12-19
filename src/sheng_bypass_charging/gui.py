@@ -35,6 +35,7 @@ from .core import (  # noqa: E402
     load_prefs,
     read_denial_theme,
     recover_fixed_pd_9v,
+    remember_charge_state,
     save_config,
     save_prefs,
     set_limit,
@@ -796,8 +797,15 @@ class BypassWindow(Adw.ApplicationWindow):
         smart_group.add(self._tray_switch)
 
         # 4. Boot Default & System Persistence Group
-        boot_group = Adw.PreferencesGroup(title="开机默认策略")
+        boot_group = Adw.PreferencesGroup(title="记忆与开机默认策略")
         body.append(boot_group)
+
+        self._remember_switch = Adw.SwitchRow(
+            title="自动记忆模式与充电上限",
+            subtitle="手动调整充电上限或切换旁路模式后自动保存，重启自动恢复",
+        )
+        self._remember_switch.connect("notify::active", self._on_remember_toggled)
+        boot_group.add(self._remember_switch)
 
         self._boot_row = Adw.ActionRow(
             title="当前开机配置",
@@ -917,6 +925,7 @@ class BypassWindow(Adw.ApplicationWindow):
             self._auto_mode_row.set_selected(0 if amode == "inhibit-charge" else 1)
             self._only_usb_switch.set_active(bool(self._prefs.get("only_when_usb_online", True)))
             self._notify_switch.set_active(bool(self._prefs.get("notify_on_switch", True)))
+            self._remember_switch.set_active(bool(self._prefs.get("remember_state", True)))
             self._tray_switch.set_active(self._is_tray_service_active())
         finally:
             self._syncing_ui = False
@@ -1118,42 +1127,52 @@ class BypassWindow(Adw.ApplicationWindow):
             self._syncing_ui = False
 
     def _apply_mode_async(self, target_mode: str) -> None:
-        bat_dir, _, _ = get_paths()
+        bat_dir, _, config_path = get_paths()
 
-        def _work() -> str:
+        def _work() -> tuple[str, dict[str, Any]]:
             set_mode(bat_dir, target_mode, allow_pkexec=True)
-            return target_mode
+            saved = remember_charge_state(bat_dir, config_path, mode=target_mode)
+            return target_mode, saved
 
-        def _done(res: str | None, err: Exception | None) -> None:
+        def _done(res: tuple[str, dict[str, Any]] | None, err: Exception | None) -> None:
             if err is not None:
                 self._toast(f"切换失败：{err}")
             elif res is not None:
+                mode_val, saved = res
                 self._reset_smoothing()
-                if res != "auto":
-                    save_prefs({"preferred_bypass_mode": res})
+                if mode_val != "auto" and saved.get("skipped"):
+                    save_prefs({"preferred_bypass_mode": mode_val})
+                suffix = "（已记忆）" if (saved.get("saved_config") or saved.get("saved_prefs")) else ""
                 labels = {
-                    "auto": "已切换为自动充电模式",
-                    "inhibit-charge": "已开启持续硬件旁路供电 (~0 mA)",
-                    "inhibit-charge-awake": "已开启亮屏旁路（休眠自动恢复充电）",
+                    "auto": f"已切换为自动充电模式{suffix}",
+                    "inhibit-charge": f"已开启持续硬件旁路供电 (~0 mA){suffix}",
+                    "inhibit-charge-awake": f"已开启亮屏旁路（休眠自动恢复充电）{suffix}",
                 }
-                self._toast(labels.get(res, f"已切换至 {res}"))
+                self._toast(labels.get(mode_val, f"已切换至 {mode_val}{suffix}"))
             self.refresh_all()
 
         self._run_async(_work, _done)
 
     def _apply_limit_async(self, target_limit: int) -> None:
-        bat_dir, _, _ = get_paths()
+        bat_dir, _, config_path = get_paths()
 
-        def _work() -> int:
+        def _work() -> tuple[int, dict[str, Any]]:
             set_limit(bat_dir, target_limit, allow_pkexec=True)
-            return target_limit
+            saved = remember_charge_state(bat_dir, config_path, limit=target_limit)
+            return target_limit, saved
 
-        def _done(res: int | None, err: Exception | None) -> None:
+        def _done(res: tuple[int, dict[str, Any]] | None, err: Exception | None) -> None:
             if err is not None:
                 self._toast(f"设置充电上限失败：{err}")
             elif res is not None:
+                lim_val, saved = res
                 self._reset_smoothing()
-                msg = "已取消充电上限（可充至 100%）" if res == LIMIT_MAX else f"充电上限已设为 {res}%"
+                suffix = "（已记忆，重启保留）" if (saved.get("saved_config") or saved.get("saved_prefs")) else ""
+                msg = (
+                    f"已取消充电上限（可充至 100%）{suffix}"
+                    if lim_val == LIMIT_MAX
+                    else f"充电上限已设为 {lim_val}%{suffix}"
+                )
                 self._toast(msg)
             self.refresh_all()
 
@@ -1304,6 +1323,19 @@ class BypassWindow(Adw.ApplicationWindow):
 
         self._run_async(_work, _done)
 
+    def _on_remember_toggled(self, switch: Adw.SwitchRow, _pspec: Any) -> None:
+        if self._syncing_ui:
+            return
+        enabled = switch.get_active()
+        save_prefs({"remember_state": enabled})
+        if enabled:
+            bat_dir, _, config_path = get_paths()
+            saved = remember_charge_state(bat_dir, config_path, force=True)
+            self._toast(f"已开启自动记忆（当前：MODE={saved['mode']} · LIMIT={saved['limit']}%）")
+            self.refresh_all()
+        else:
+            self._toast("已关闭自动记忆（仅在手动点击保存时更新开机配置）")
+
     def _on_save_boot_clicked(self, _btn: Gtk.Button) -> None:
         _, _, config_path = get_paths()
         mode = self._last_status.get("charge_behaviour") or "auto"
@@ -1312,6 +1344,10 @@ class BypassWindow(Adw.ApplicationWindow):
 
         def _work() -> tuple[str, int]:
             save_config(config_path, mode, limit, allow_pkexec=True)
+            try:
+                save_prefs({"saved_mode": mode, "saved_limit": limit})
+            except OSError:
+                pass
             return mode, limit
 
         def _done(res: tuple[str, int] | None, err: Exception | None) -> None:

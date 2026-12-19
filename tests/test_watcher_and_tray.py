@@ -18,6 +18,8 @@ from sheng_bypass_charging.core import (  # noqa: E402
     decode_fixed_pdo,
     is_fixed_9v_pdo,
     read_denial_theme,
+    remember_charge_state,
+    restore_remembered_state_if_needed,
 )
 from sheng_bypass_charging.watcher import (  # noqa: E402
     AutoBypassController,
@@ -166,6 +168,24 @@ class WatcherTest(unittest.TestCase):
         self.assertFalse(is_fixed_9v_pdo("0001912c"))  # 5V / 3A
         self.assertIsNone(decode_fixed_pdo("c0000000"))  # PPS APDO
         self.assertIsNone(decode_fixed_pdo("00000000"))
+
+    def test_readonly_config_fallback_restore_on_login(self) -> None:
+        # Simulate an older install where /etc/xiaomi-sheng-bypass-charging.conf is read-only
+        self._write(self.cfg, "MODE=auto\nLIMIT=100\n")
+        os.utime(self.cfg, (time.time() - 30, time.time() - 30))
+        self.cfg.chmod(0o444)
+        try:
+            res = remember_charge_state(self.bat, self.cfg, mode="auto", limit=95, prefs_path=self.prefs_file)
+            self.assertFalse(res["saved_config"])
+            self.assertTrue(res["saved_prefs"])
+
+            # Simulate reboot with boot config applying LIMIT=100
+            self._write(self.bat / "charge_control_end_threshold", "100\n")
+            restored = restore_remembered_state_if_needed(self.bat, self.cfg, prefs_path=self.prefs_file)
+            self.assertTrue(restored)
+            self.assertEqual((self.bat / "charge_control_end_threshold").read_text().strip(), "95")
+        finally:
+            self.cfg.chmod(0o644)
 
 
 class TrayAndMenuVariantTest(unittest.TestCase):

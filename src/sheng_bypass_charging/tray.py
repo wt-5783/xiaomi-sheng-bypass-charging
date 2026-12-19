@@ -33,6 +33,8 @@ from .core import (  # noqa: E402
     get_paths,
     load_prefs,
     recover_fixed_pd_9v,
+    remember_charge_state,
+    restore_remembered_state_if_needed,
     save_prefs,
     send_desktop_notification,
     set_limit,
@@ -153,6 +155,7 @@ ID_LIMIT_MENU = 20
 ID_LIMIT_60 = 21
 ID_LIMIT_80 = 22
 ID_LIMIT_90 = 23
+ID_LIMIT_95 = 25
 ID_LIMIT_100 = 24
 ID_AUTO_ANDROID = 30
 ID_RECOVER_PD = 35
@@ -287,6 +290,8 @@ class BypassTrayDaemon:
         self._auto_ctrl = AutoBypassController(on_state_change=self._on_auto_state_change)
 
     def start(self) -> None:
+        bat_dir, _, config_path = get_paths()
+        restore_remembered_state_if_needed(bat_dir, config_path)
         self._refresh_status_and_icon(emit=False)
         self._connect_wayland()
         self.conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -566,12 +571,13 @@ class BypassTrayDaemon:
             pass
 
     def _quick_toggle(self) -> None:
-        bat_dir, _, _ = get_paths()
+        bat_dir, _, config_path = get_paths()
         beh = self._status.get("charge_behaviour") or "auto"
         prefs = load_prefs()
         target = str(prefs.get("preferred_bypass_mode", "inhibit-charge")) if beh == "auto" else "auto"
         try:
             set_mode(bat_dir, target, allow_pkexec=True)
+            remember_charge_state(bat_dir, config_path, mode=target)
             self._refresh_status_and_icon(emit=True)
             if prefs.get("notify_on_switch", True):
                 if target == "auto":
@@ -639,6 +645,16 @@ class BypassTrayDaemon:
                     "visible": GLib.Variant("b", True),
                     "toggle-type": GLib.Variant("s", "radio"),
                     "toggle-state": GLib.Variant("i", 1 if thr == 90 else 0),
+                },
+            ),
+            self._menu_item(
+                ID_LIMIT_95,
+                {
+                    "label": GLib.Variant("s", "95%（高电量旁路）"),
+                    "enabled": GLib.Variant("b", kernel_ok),
+                    "visible": GLib.Variant("b", True),
+                    "toggle-type": GLib.Variant("s", "radio"),
+                    "toggle-state": GLib.Variant("i", 1 if thr == 95 else 0),
                 },
             ),
             self._menu_item(
@@ -820,24 +836,32 @@ class BypassTrayDaemon:
         return False
 
     def _activate_menu_id(self, item_id: int) -> None:
-        bat_dir, _, _ = get_paths()
+        bat_dir, _, config_path = get_paths()
         try:
             if item_id == ID_MODE_AUTO:
                 set_mode(bat_dir, "auto", allow_pkexec=True)
+                remember_charge_state(bat_dir, config_path, mode="auto")
             elif item_id == ID_MODE_INHIBIT:
                 set_mode(bat_dir, "inhibit-charge", allow_pkexec=True)
-                save_prefs({"preferred_bypass_mode": "inhibit-charge"})
+                remember_charge_state(bat_dir, config_path, mode="inhibit-charge")
             elif item_id == ID_MODE_AWAKE:
                 set_mode(bat_dir, "inhibit-charge-awake", allow_pkexec=True)
-                save_prefs({"preferred_bypass_mode": "inhibit-charge-awake"})
+                remember_charge_state(bat_dir, config_path, mode="inhibit-charge-awake")
             elif item_id == ID_LIMIT_60:
                 set_limit(bat_dir, 60, allow_pkexec=True)
+                remember_charge_state(bat_dir, config_path, limit=60)
             elif item_id == ID_LIMIT_80:
                 set_limit(bat_dir, 80, allow_pkexec=True)
+                remember_charge_state(bat_dir, config_path, limit=80)
             elif item_id == ID_LIMIT_90:
                 set_limit(bat_dir, 90, allow_pkexec=True)
+                remember_charge_state(bat_dir, config_path, limit=90)
+            elif item_id == ID_LIMIT_95:
+                set_limit(bat_dir, 95, allow_pkexec=True)
+                remember_charge_state(bat_dir, config_path, limit=95)
             elif item_id == ID_LIMIT_100:
                 set_limit(bat_dir, 100, allow_pkexec=True)
+                remember_charge_state(bat_dir, config_path, limit=100)
             elif item_id == ID_AUTO_ANDROID:
                 prefs = load_prefs()
                 new_val = not bool(prefs.get("auto_android_enabled", False))

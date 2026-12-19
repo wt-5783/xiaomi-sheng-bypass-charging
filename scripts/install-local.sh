@@ -111,6 +111,16 @@ else
   echo "Preserving existing ${DESTDIR}/etc/xiaomi-sheng-bypass-charging.conf"
 fi
 
+if [[ -z "$DESTDIR" && -f /etc/xiaomi-sheng-bypass-charging.conf ]]; then
+  for grp in wheel sudo plugdev; do
+    if getent group "$grp" >/dev/null 2>&1; then
+      chgrp "$grp" /etc/xiaomi-sheng-bypass-charging.conf 2>/dev/null || true
+      chmod 0664 /etc/xiaomi-sheng-bypass-charging.conf 2>/dev/null || true
+      break
+    fi
+  done
+fi
+
 if [[ "$NO_SYSTEMD" -eq 0 && -d /run/systemd/system ]]; then
   systemctl daemon-reload
   systemctl enable xiaomi-sheng-bypass-charging-module.service

@@ -33,7 +33,7 @@ Hardware bypass charging (`charge_behaviour`), SOC charge limiting (`charge_cont
 - **Denial 原生视觉控制中心（`sheng-bypass-charging-gui`）**
   - 基于 **GTK4 + Libadwaita + Cairo**，自动读取 `~/.config/denial/settings.json` 中的暗色主题、强调色与圆角配置，适配平板 HiDPI 触控操作与侧边分屏尺寸。
   - 内置**实时硬件供电路径动画图**（USB-C → PM8550B Buck → 整机 / 电池组），一眼区分「硬件旁路直供（~0 mA）」「充电中」「上限保护旁路」「旁路补电」状态。
-  - 支持通过 **Polkit (`pkexec`)** 图形弹窗保存开机默认策略，无需进终端敲 `sudo`。
+  - 默认开启**自动记忆模式与充电上限**：通过 GUI、顶栏托盘或 CLI 调整电量上限或切换旁路模式后自动写入 `/etc/xiaomi-sheng-bypass-charging.conf`（`wheel`/`sudo`/`plugdev` 组免弹窗）与用户偏好，重启自动恢复；临时运行（`run`、`--temporary` 与游戏自动旁路）不会覆盖记忆值。
 - **Denial 顶栏原生托盘与后台守护（`sheng-bypass-charging-tray`）**
   - 纯 `Gio.DBus` + Cairo 动态矢量图标实现 `StatusNotifierItem` 与 `com.canonical.dbusmenu`（无 GTK3 依赖），原生融入 Denial 顶栏磨砂玻璃菜单：
     - **左键**：打开/置顶控制中心
