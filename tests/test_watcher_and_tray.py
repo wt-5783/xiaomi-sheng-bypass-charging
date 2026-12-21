@@ -279,7 +279,42 @@ class TrayAndMenuVariantTest(unittest.TestCase):
         self.assertIn("#fd8a36", svg_supp)
         self.assertIn('x="9.448"', svg_supp)  # orange ring + plug (not exclamation mark)
 
-        for vcode in ("ACTIVE", "LIMIT_ACTIVE", "CHARGING", "SUPPLEMENTING", "ARMED", "DISCHARGING", "UNPATCHED"):
+        # IDLE while Charging must NOT produce a stray white plug icon; keep amber bolt
+        svg_idle_chg = render_tray_icon_svg("IDLE", 35, prefer_dark=True, bat_status="Charging")
+        self.assertIn("#fcc12a", svg_idle_chg)
+        self.assertNotIn("#e0e8f3", svg_idle_chg)
+
+        # Debounce test: transient current oscillation (CHARGING <-> IDLE <-> DISCHARGING_USB)
+        # must NOT flicker the tray icon until sustained for 3 consecutive ticks,
+        # while a real mode change (charge_behaviour -> inhibit-charge) switches immediately.
+        deb = BypassTrayDaemon(GLib.MainLoop())
+        base_st = {
+            "kernel_supported": True,
+            "charge_behaviour": "auto",
+            "usb": {"online": True},
+            "battery": {"capacity_pct": 35, "status": "Charging"},
+            "verdict_code": "CHARGING",
+        }
+        _, s1 = deb._stabilize_icon_vcode(base_st, prefer_dark=True)
+        self.assertEqual(s1["group"], "charging")
+        # 1 tick of IDLE + 1 tick of DISCHARGING_USB -> must hold charging without flickering
+        _, s2 = deb._stabilize_icon_vcode({**base_st, "verdict_code": "IDLE"}, prefer_dark=True)
+        self.assertEqual(s2["group"], "charging")
+        _, s3 = deb._stabilize_icon_vcode({**base_st, "verdict_code": "DISCHARGING_USB"}, prefer_dark=True)
+        self.assertEqual(s3["group"], "charging")
+        _, s4 = deb._stabilize_icon_vcode({**base_st, "verdict_code": "DISCHARGING_USB"}, prefer_dark=True)
+        self.assertEqual(s4["group"], "charging")
+        # 3rd consecutive tick of DISCHARGING_USB -> cleanly switches to supplementing
+        _, s5 = deb._stabilize_icon_vcode({**base_st, "verdict_code": "DISCHARGING_USB"}, prefer_dark=True)
+        self.assertEqual(s5["group"], "supplementing")
+        # Hardware mode toggle -> immediate switch (0 debounce delay)
+        _, s6 = deb._stabilize_icon_vcode(
+            {**base_st, "charge_behaviour": "inhibit-charge", "verdict_code": "ACTIVE"},
+            prefer_dark=True,
+        )
+        self.assertEqual(s6["group"], "bypass")
+
+        for vcode in ("ACTIVE", "LIMIT_ACTIVE", "CHARGING", "SUPPLEMENTING", "ARMED", "DISCHARGING", "FULL", "IDLE", "UNPATCHED"):
             for dark in (True, False):
                 doc = render_tray_icon_svg(vcode, 65, prefer_dark=dark)
                 root_el = ET.fromstring(doc)

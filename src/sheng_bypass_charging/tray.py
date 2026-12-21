@@ -168,11 +168,12 @@ ID_QUIT = 41
 
 TRAY_PIXMAP_SIZE = 36
 
-# Ring-gauge (D2) tray icon palettes:
+# Ring-gauge (D2) tray icon palettes (strictly matching the 5 agreed visual states + error):
 #   - Both manual bypass (ACTIVE) and charge-limit bypass (LIMIT_ACTIVE) unify as emerald full ring + plug.
-#   - Battery supplementing (SUPPLEMENTING / DISCHARGING_USB) uses orange SOC ring + plug.
-#   - Charging uses amber SOC ring + lightning bolt.
+#   - Battery supplementing (SUPPLEMENTING / sustained DISCHARGING_USB) uses orange SOC ring + plug.
+#   - Charging (CHARGING, and transient IDLE while charging) uses amber SOC ring + lightning bolt.
 #   - Armed uses cyan dashed SOC ring + plug.
+#   - Unplugged / battery power uses neutral SOC ring + center dot (no mystery white plug).
 #   - Errors (INHIBIT_MISMATCH / UNPATCHED) use red full ring + exclamation mark.
 _RING_PALETTE_DARK: dict[str, tuple[str, tuple[float, float, float]]] = {
     "bypass": ("#34da99", (0.204, 0.855, 0.600)),
@@ -180,7 +181,6 @@ _RING_PALETTE_DARK: dict[str, tuple[str, tuple[float, float, float]]] = {
     "charging": ("#fcc12a", (0.988, 0.757, 0.165)),
     "armed": ("#4fccfa", (0.310, 0.800, 0.980)),
     "error": ("#f87171", (0.973, 0.443, 0.443)),
-    "idle": ("#e0e8f3", (0.878, 0.910, 0.953)),
     "battery": ("#e0e8f3", (0.878, 0.910, 0.953)),
 }
 
@@ -190,9 +190,11 @@ _RING_PALETTE_LIGHT: dict[str, tuple[str, tuple[float, float, float]]] = {
     "charging": ("#d98606", (0.851, 0.525, 0.024)),
     "armed": ("#058bd1", (0.020, 0.545, 0.820)),
     "error": ("#dc2626", (0.863, 0.149, 0.149)),
-    "idle": ("#334155", (0.200, 0.255, 0.333)),
     "battery": ("#334155", (0.200, 0.255, 0.333)),
 }
+
+# Number of consecutive 2s ticks required before current-only fluctuations switch icon group.
+_CURRENT_DEBOUNCE_TICKS = 3
 
 
 def _resolve_tray_visual(
@@ -200,6 +202,8 @@ def _resolve_tray_visual(
     capacity_pct: int | None,
     *,
     prefer_dark: bool = True,
+    bat_status: str | None = None,
+    prev_group: str | None = None,
 ) -> dict[str, Any]:
     """Map verdict code & SOC to a unified D2 ring-gauge visual descriptor."""
     if vcode in ("ACTIVE", "LIMIT_ACTIVE"):
@@ -212,8 +216,18 @@ def _resolve_tray_visual(
         group, glyph, full_ring, dashed = "armed", "plug", False, True
     elif vcode in ("INHIBIT_MISMATCH", "UNPATCHED"):
         group, glyph, full_ring, dashed = "error", "exclaim", True, False
-    elif vcode in ("FULL", "IDLE"):
-        group, glyph, full_ring, dashed = "idle", "plug", True, False
+    elif vcode == "FULL":
+        # Full on USB: unified steady emerald full ring + plug (0 mA on AC, no separate white plug)
+        group, glyph, full_ring, dashed = "bypass", "plug", True, False
+    elif vcode == "IDLE":
+        # Transient ~0 mA in auto mode (often current crossing zero on weak USB):
+        # keep charging/supplementing continuity instead of flashing an unrelated icon.
+        if prev_group == "supplementing":
+            group, glyph, full_ring, dashed = "supplementing", "plug", False, False
+        elif prev_group == "charging" or bat_status == "Charging":
+            group, glyph, full_ring, dashed = "charging", "bolt", False, False
+        else:
+            group, glyph, full_ring, dashed = "battery", "dot", False, False
     else:
         group, glyph, full_ring, dashed = "battery", "dot", False, False
 
@@ -257,9 +271,17 @@ def render_tray_icon_svg(
     capacity_pct: int | None,
     *,
     prefer_dark: bool = True,
+    bat_status: str | None = None,
+    prev_group: str | None = None,
 ) -> str:
     """Render a crisp 24x24 vector SVG tray icon (D2 ring gauge) for Denial / HiDPI bars."""
-    spec = _resolve_tray_visual(vcode, capacity_pct, prefer_dark=prefer_dark)
+    spec = _resolve_tray_visual(
+        vcode,
+        capacity_pct,
+        prefer_dark=prefer_dark,
+        bat_status=bat_status,
+        prev_group=prev_group,
+    )
     color = spec["color_hex"]
     sweep = _ring_arc_sweep(spec["pct"], spec["full_ring"])
     dash_attr = ' stroke-dasharray="3.0 2.8"' if spec["dashed"] else ""
@@ -329,9 +351,17 @@ def render_tray_icon_argb32(
     size: int = TRAY_PIXMAP_SIZE,
     *,
     prefer_dark: bool = True,
+    bat_status: str | None = None,
+    prev_group: str | None = None,
 ) -> bytes:
     """Render a crisp D2 ring-gauge Cairo fallback pixmap and return big-endian ARGB32 bytes."""
-    spec = _resolve_tray_visual(vcode, capacity_pct, prefer_dark=prefer_dark)
+    spec = _resolve_tray_visual(
+        vcode,
+        capacity_pct,
+        prefer_dark=prefer_dark,
+        bat_status=bat_status,
+        prev_group=prev_group,
+    )
     r, g, b = spec["color_rgb"]
     u = size / 24.0
     cx, cy = 12.0 * u, 12.0 * u
@@ -453,6 +483,10 @@ class BypassTrayDaemon:
         self._icon_name = ""
         self._icon_theme_path = ""
         self._icon_sig: tuple[str, str, int] = ("", "", -1)
+        self._icon_group: str = ""
+        self._icon_hw_key: tuple[bool, str | None, bool | None] | None = None
+        self._pending_group: str | None = None
+        self._pending_group_ticks: int = 0
         self._icon_dir = self._resolve_icon_cache_dir()
 
         self._wl_monitor = ForeignToplevelMonitor()
@@ -650,6 +684,75 @@ class BypassTrayDaemon:
         except OSError:
             return False
 
+    def _stabilize_icon_vcode(
+        self,
+        st: dict[str, Any],
+        *,
+        prefer_dark: bool,
+    ) -> tuple[str, dict[str, Any]]:
+        """Debounce transient current-only icon flips while keeping mode/USB changes instant."""
+        vcode = str(st.get("verdict_code", "DISCHARGING"))
+        cap = st.get("battery", {}).get("capacity_pct")
+        bat_status = st.get("battery", {}).get("status")
+        hw_key = (
+            bool(st.get("kernel_supported")),
+            st.get("charge_behaviour"),
+            st.get("usb", {}).get("online"),
+        )
+        raw_spec = _resolve_tray_visual(
+            vcode,
+            cap,
+            prefer_dark=prefer_dark,
+            bat_status=bat_status,
+            prev_group=self._icon_group or None,
+        )
+        candidate_group = raw_spec["group"]
+
+        # Apply immediately on first render or whenever hardware mode / USB attach state changes.
+        if not self._icon_group or hw_key != self._icon_hw_key:
+            self._icon_hw_key = hw_key
+            self._icon_group = candidate_group
+            self._pending_group = None
+            self._pending_group_ticks = 0
+            return vcode, raw_spec
+
+        if candidate_group == self._icon_group:
+            self._pending_group = None
+            self._pending_group_ticks = 0
+            return vcode, raw_spec
+
+        # Current-only oscillation (e.g. charging <-> supplementing on marginal USB power):
+        # require consecutive ticks before switching the icon group.
+        if self._pending_group == candidate_group:
+            self._pending_group_ticks += 1
+        else:
+            self._pending_group = candidate_group
+            self._pending_group_ticks = 1
+
+        if self._pending_group_ticks >= _CURRENT_DEBOUNCE_TICKS:
+            self._icon_group = candidate_group
+            self._pending_group = None
+            self._pending_group_ticks = 0
+            return vcode, raw_spec
+
+        # Hold the previous visual group while waiting for stability, keeping SOC arc fresh.
+        held_vcode = {
+            "bypass": "ACTIVE",
+            "supplementing": "SUPPLEMENTING",
+            "charging": "CHARGING",
+            "armed": "ARMED",
+            "error": "INHIBIT_MISMATCH",
+            "battery": "DISCHARGING",
+        }.get(self._icon_group, vcode)
+        held_spec = _resolve_tray_visual(
+            held_vcode,
+            cap,
+            prefer_dark=prefer_dark,
+            bat_status=bat_status,
+            prev_group=self._icon_group,
+        )
+        return held_vcode, held_spec
+
     def _refresh_status_and_icon(self, *, emit: bool) -> None:
         bat_dir, usb_dir, config_path = get_paths()
         prev_vcode = self._status.get("verdict_code")
@@ -663,11 +766,18 @@ class BypassTrayDaemon:
 
         vcode = str(st.get("verdict_code", "DISCHARGING"))
         cap = st.get("battery", {}).get("capacity_pct")
+        bat_status = st.get("battery", {}).get("status")
         prefer_dark = bool(read_denial_theme().get("prefer_dark", True))
-        spec = _resolve_tray_visual(vcode, cap, prefer_dark=prefer_dark)
+        icon_vcode, spec = self._stabilize_icon_vcode(st, prefer_dark=prefer_dark)
         sig = (spec["theme_tag"], spec["group"], int(spec["pct"]))
         if sig != self._icon_sig or not self._icon_bytes:
-            svg_text = render_tray_icon_svg(vcode, cap, prefer_dark=prefer_dark)
+            svg_text = render_tray_icon_svg(
+                icon_vcode,
+                cap,
+                prefer_dark=prefer_dark,
+                bat_status=bat_status,
+                prev_group=self._icon_group or None,
+            )
             if self._ensure_svg_icon(spec["icon_name"], svg_text):
                 self._icon_name = spec["icon_name"]
                 self._icon_theme_path = str(self._icon_dir)
@@ -675,10 +785,12 @@ class BypassTrayDaemon:
                 self._icon_name = ""
                 self._icon_theme_path = ""
             self._icon_bytes = render_tray_icon_argb32(
-                vcode,
+                icon_vcode,
                 cap,
                 self._icon_size,
                 prefer_dark=prefer_dark,
+                bat_status=bat_status,
+                prev_group=self._icon_group or None,
             )
             self._icon_sig = sig
             if emit:
