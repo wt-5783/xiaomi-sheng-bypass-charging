@@ -36,7 +36,11 @@ Hardware bypass charging (`charge_behaviour`), SOC charge limiting (`charge_cont
   - 默认开启**自动记忆模式与充电上限**：通过 GUI、顶栏托盘或 CLI 调整电量上限或切换旁路模式后自动写入 `/etc/xiaomi-sheng-bypass-charging.conf`（`wheel`/`sudo`/`plugdev` 组免弹窗）与用户偏好，重启自动恢复；临时运行（`run`、`--temporary` 与游戏自动旁路）不会覆盖记忆值。
 - **Denial 顶栏原生托盘与后台守护（`sheng-bypass-charging-tray`）**
   - 纯 `Gio.DBus` + **纯矢量 SVG**（`IconName` / `IconThemePath` 自适应 Denial 深浅色主题，无 HiDPI 缩放模糊，并附 `36×36` Cairo 位图后备）实现 `StatusNotifierItem` 与 `com.canonical.dbusmenu`（无 GTK3 依赖），原生融入 Denial 顶栏磨砂玻璃菜单：
-    - **直观环形状态图标**：翡翠绿完整圆环 + 插头 = 硬件旁路直供（强制旁路与上限旁路统一）；橙环 + 插头 = 电池补电；琥珀进度环 + 闪电 = 正常充电；青色虚线环 + 插头 = 旁路待命；中性进度环 = 电池供电。
+    - **正交环形状态图标（形状 = 供电模式，红/黄/绿/白 = 能量流向）**：
+      - **翡翠绿满环 + 插头**：硬件旁路直供中（手动旁路与上限旁路统一，~0 mA）
+      - **琥珀黄进度环 + 闪电**：正常充电中
+      - **珊瑚红进度环 + 插头 / 闪电**：电池正在掉电（旁路电池补电 / 充电器功率不足）
+      - **灰白进度环 + 圆点**：电池供电、自然充满（满圈圆点）及模块未加载时的真实电量兜底
     - **左键**：打开/置顶控制中心
     - **中键**：一键开关硬件旁路并弹出 Denial 桌面通知
     - **右键**：查看实时电流/功率、切换三种模式、调整 60%/80%/90%/95%/100% 充电上限、开关 Android 自动旁路

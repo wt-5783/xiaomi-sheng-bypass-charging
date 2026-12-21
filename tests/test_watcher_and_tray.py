@@ -269,15 +269,47 @@ class TrayAndMenuVariantTest(unittest.TestCase):
         except Exception as exc:  # noqa: BLE001
             self.skipTest(f"GTK/Cairo/GLib bindings unavailable in CI: {exc}")
 
-        # Verify D2 ring-gauge SVG output across all states & dark/light palettes
+        # Verify orthogonal D2 ring-gauge SVG output across all states & dark/light palettes
         svg_active = render_tray_icon_svg("ACTIVE", 55, prefer_dark=True)
         svg_limit = render_tray_icon_svg("LIMIT_ACTIVE", 95, prefer_dark=True)
         self.assertEqual(svg_active, svg_limit)  # D2: unified full emerald ring + plug
         self.assertIn("#34da99", svg_active)
+        self.assertIn('x="9.448"', svg_active)  # plug
 
+        # Bypass supplementing -> coral red SOC ring + plug
         svg_supp = render_tray_icon_svg("SUPPLEMENTING", 85, prefer_dark=True)
-        self.assertIn("#fd8a36", svg_supp)
-        self.assertIn('x="9.448"', svg_supp)  # orange ring + plug (not exclamation mark)
+        self.assertIn("#f7584a", svg_supp)
+        self.assertIn('x="9.448"', svg_supp)
+
+        # Weak charger draining while not bypassed -> coral red SOC ring + bolt
+        svg_weak = render_tray_icon_svg("DISCHARGING_USB", 35, prefer_dark=True)
+        self.assertIn("#f7584a", svg_weak)
+        self.assertIn("M 13.116 6.048", svg_weak)  # bolt
+
+        # Unplugged ARMED -> plain white battery ring + dot (no plug when unplugged)
+        svg_armed = render_tray_icon_svg("ARMED", 80, prefer_dark=True)
+        svg_disch = render_tray_icon_svg("DISCHARGING", 80, prefer_dark=True)
+        self.assertEqual(svg_armed, svg_disch)
+        self.assertIn("#e0e8f3", svg_armed)
+        self.assertIn('r="3.0"', svg_armed)
+
+        # Naturally FULL -> white full ring + dot (never green bypass)
+        svg_full = render_tray_icon_svg("FULL", 100, prefer_dark=True)
+        self.assertIn("#e0e8f3", svg_full)
+        self.assertIn('r="3.0"', svg_full)
+        self.assertNotIn("#34da99", svg_full)
+
+        # UNPATCHED -> reflects real battery state (amber bolt if charging, white dot if on battery)
+        svg_unp_chg = render_tray_icon_svg(
+            "UNPATCHED", 50, prefer_dark=True, usb_online=True, bat_current_ma=1800.0
+        )
+        self.assertIn("#fcc12a", svg_unp_chg)
+        self.assertIn("M 13.116 6.048", svg_unp_chg)
+        svg_unp_bat = render_tray_icon_svg(
+            "UNPATCHED", 50, prefer_dark=True, usb_online=False, bat_current_ma=-500.0
+        )
+        self.assertIn("#e0e8f3", svg_unp_bat)
+        self.assertIn('r="3.0"', svg_unp_bat)
 
         # IDLE while Charging must NOT produce a stray white plug icon; keep amber bolt
         svg_idle_chg = render_tray_icon_svg("IDLE", 35, prefer_dark=True, bat_status="Charging")
@@ -292,21 +324,22 @@ class TrayAndMenuVariantTest(unittest.TestCase):
             "kernel_supported": True,
             "charge_behaviour": "auto",
             "usb": {"online": True},
-            "battery": {"capacity_pct": 35, "status": "Charging"},
+            "battery": {"capacity_pct": 35, "status": "Charging", "current_ma": 500.0},
             "verdict_code": "CHARGING",
         }
         _, s1 = deb._stabilize_icon_vcode(base_st, prefer_dark=True)
         self.assertEqual(s1["group"], "charging")
-        # 1 tick of IDLE + 1 tick of DISCHARGING_USB -> must hold charging without flickering
+        # 1 tick of IDLE + 2 ticks of DISCHARGING_USB -> must hold charging without flickering
         _, s2 = deb._stabilize_icon_vcode({**base_st, "verdict_code": "IDLE"}, prefer_dark=True)
         self.assertEqual(s2["group"], "charging")
         _, s3 = deb._stabilize_icon_vcode({**base_st, "verdict_code": "DISCHARGING_USB"}, prefer_dark=True)
         self.assertEqual(s3["group"], "charging")
         _, s4 = deb._stabilize_icon_vcode({**base_st, "verdict_code": "DISCHARGING_USB"}, prefer_dark=True)
         self.assertEqual(s4["group"], "charging")
-        # 3rd consecutive tick of DISCHARGING_USB -> cleanly switches to supplementing
+        # 3rd consecutive tick of DISCHARGING_USB -> cleanly switches to charging_drain (coral bolt)
         _, s5 = deb._stabilize_icon_vcode({**base_st, "verdict_code": "DISCHARGING_USB"}, prefer_dark=True)
-        self.assertEqual(s5["group"], "supplementing")
+        self.assertEqual(s5["group"], "charging_drain")
+        self.assertEqual(s5["glyph"], "bolt")
         # Hardware mode toggle -> immediate switch (0 debounce delay)
         _, s6 = deb._stabilize_icon_vcode(
             {**base_st, "charge_behaviour": "inhibit-charge", "verdict_code": "ACTIVE"},
@@ -314,7 +347,7 @@ class TrayAndMenuVariantTest(unittest.TestCase):
         )
         self.assertEqual(s6["group"], "bypass")
 
-        for vcode in ("ACTIVE", "LIMIT_ACTIVE", "CHARGING", "SUPPLEMENTING", "ARMED", "DISCHARGING", "FULL", "IDLE", "UNPATCHED"):
+        for vcode in ("ACTIVE", "LIMIT_ACTIVE", "CHARGING", "SUPPLEMENTING", "DISCHARGING_USB", "ARMED", "DISCHARGING", "FULL", "IDLE", "UNPATCHED"):
             for dark in (True, False):
                 doc = render_tray_icon_svg(vcode, 65, prefer_dark=dark)
                 root_el = ET.fromstring(doc)

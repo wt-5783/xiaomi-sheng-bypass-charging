@@ -168,28 +168,29 @@ ID_QUIT = 41
 
 TRAY_PIXMAP_SIZE = 36
 
-# Ring-gauge (D2) tray icon palettes (strictly matching the 5 agreed visual states + error):
-#   - Both manual bypass (ACTIVE) and charge-limit bypass (LIMIT_ACTIVE) unify as emerald full ring + plug.
-#   - Battery supplementing (SUPPLEMENTING / sustained DISCHARGING_USB) uses orange SOC ring + plug.
-#   - Charging (CHARGING, and transient IDLE while charging) uses amber SOC ring + lightning bolt.
-#   - Armed uses cyan dashed SOC ring + plug.
-#   - Unplugged / battery power uses neutral SOC ring + center dot (no mystery white plug).
-#   - Errors (INHIBIT_MISMATCH / UNPATCHED) use red full ring + exclamation mark.
+# Orthogonal D2 ring-gauge tray icon palette (3 shapes x 4 colors, zero error badges):
+#   Shape = power path:
+#     - plug : plugged in, hardware bypass active (USB directly powers system)
+#     - bolt : plugged in, normal charging mode
+#     - dot  : on battery / naturally full 100% / fallback (never shows plug when unplugged)
+#   Color = battery energy flow:
+#     - emerald (#34da99)   : bypass active (~0 mA, safe / protected)
+#     - amber   (#fcc12a)   : charging normally toward target
+#     - coral   (#f7584a)   : battery draining while plugged in (bypass supplementing / weak charger)
+#     - white   (#e0e8f3)   : on battery / naturally full 100% / neutral default
 _RING_PALETTE_DARK: dict[str, tuple[str, tuple[float, float, float]]] = {
     "bypass": ("#34da99", (0.204, 0.855, 0.600)),
-    "supplementing": ("#fd8a36", (0.992, 0.541, 0.212)),
+    "bypass_drain": ("#f7584a", (0.969, 0.345, 0.290)),
     "charging": ("#fcc12a", (0.988, 0.757, 0.165)),
-    "armed": ("#4fccfa", (0.310, 0.800, 0.980)),
-    "error": ("#f87171", (0.973, 0.443, 0.443)),
+    "charging_drain": ("#f7584a", (0.969, 0.345, 0.290)),
     "battery": ("#e0e8f3", (0.878, 0.910, 0.953)),
 }
 
 _RING_PALETTE_LIGHT: dict[str, tuple[str, tuple[float, float, float]]] = {
     "bypass": ("#0ca66f", (0.047, 0.651, 0.435)),
-    "supplementing": ("#df5d11", (0.875, 0.365, 0.067)),
+    "bypass_drain": ("#d93829", (0.851, 0.220, 0.161)),
     "charging": ("#d98606", (0.851, 0.525, 0.024)),
-    "armed": ("#058bd1", (0.020, 0.545, 0.820)),
-    "error": ("#dc2626", (0.863, 0.149, 0.149)),
+    "charging_drain": ("#d93829", (0.851, 0.220, 0.161)),
     "battery": ("#334155", (0.200, 0.255, 0.333)),
 }
 
@@ -203,33 +204,49 @@ def _resolve_tray_visual(
     *,
     prefer_dark: bool = True,
     bat_status: str | None = None,
+    usb_online: bool | None = None,
+    bat_current_ma: float | None = None,
     prev_group: str | None = None,
 ) -> dict[str, Any]:
-    """Map verdict code & SOC to a unified D2 ring-gauge visual descriptor."""
+    """Map telemetry & verdict code to the orthogonal D2 ring-gauge visual descriptor."""
     if vcode in ("ACTIVE", "LIMIT_ACTIVE"):
-        group, glyph, full_ring, dashed = "bypass", "plug", True, False
-    elif vcode in ("SUPPLEMENTING", "DISCHARGING_USB"):
-        group, glyph, full_ring, dashed = "supplementing", "plug", False, False
+        group, glyph, full_ring = "bypass", "plug", True
+    elif vcode == "SUPPLEMENTING":
+        group, glyph, full_ring = "bypass_drain", "plug", False
     elif vcode == "CHARGING":
-        group, glyph, full_ring, dashed = "charging", "bolt", False, False
-    elif vcode == "ARMED":
-        group, glyph, full_ring, dashed = "armed", "plug", False, True
-    elif vcode in ("INHIBIT_MISMATCH", "UNPATCHED"):
-        group, glyph, full_ring, dashed = "error", "exclaim", True, False
+        group, glyph, full_ring = "charging", "bolt", False
+    elif vcode == "DISCHARGING_USB":
+        group, glyph, full_ring = "charging_drain", "bolt", False
     elif vcode == "FULL":
-        # Full on USB: unified steady emerald full ring + plug (0 mA on AC, no separate white plug)
-        group, glyph, full_ring, dashed = "bypass", "plug", True, False
+        # Naturally charged to 100%: clean white full ring + dot (never confused with green bypass)
+        group, glyph, full_ring = "battery", "dot", True
     elif vcode == "IDLE":
         # Transient ~0 mA in auto mode (often current crossing zero on weak USB):
-        # keep charging/supplementing continuity instead of flashing an unrelated icon.
-        if prev_group == "supplementing":
-            group, glyph, full_ring, dashed = "supplementing", "plug", False, False
+        # keep charging/drain continuity instead of flashing an unrelated icon.
+        if prev_group == "charging_drain":
+            group, glyph, full_ring = "charging_drain", "bolt", False
+        elif prev_group == "bypass_drain":
+            group, glyph, full_ring = "bypass_drain", "plug", False
         elif prev_group == "charging" or bat_status == "Charging":
-            group, glyph, full_ring, dashed = "charging", "bolt", False, False
+            group, glyph, full_ring = "charging", "bolt", False
         else:
-            group, glyph, full_ring, dashed = "battery", "dot", False, False
+            group, glyph, full_ring = "battery", "dot", False
+    elif vcode in ("UNPATCHED", "INHIBIT_MISMATCH"):
+        # Tray icon always reflects real battery/charging state rather than plugin error badges.
+        if usb_online:
+            if bat_current_ma is not None and bat_current_ma > 60.0:
+                group, glyph, full_ring = "charging", "bolt", False
+            elif bat_current_ma is not None and bat_current_ma < -60.0:
+                group, glyph, full_ring = "charging_drain", "bolt", False
+            elif bat_status == "Charging":
+                group, glyph, full_ring = "charging", "bolt", False
+            else:
+                group, glyph, full_ring = "battery", "dot", bat_status == "Full"
+        else:
+            group, glyph, full_ring = "battery", "dot", False
     else:
-        group, glyph, full_ring, dashed = "battery", "dot", False, False
+        # DISCHARGING, ARMED (unplugged, still on battery), USB_ONLINE fallback: neutral battery ring + dot
+        group, glyph, full_ring = "battery", "dot", False
 
     raw_pct = capacity_pct if isinstance(capacity_pct, int) else 50
     clamped_pct = max(0, min(100, raw_pct))
@@ -239,16 +256,16 @@ def _resolve_tray_visual(
     palette = _RING_PALETTE_DARK if prefer_dark else _RING_PALETTE_LIGHT
     color_hex, color_rgb = palette[group]
     theme_tag = "dark" if prefer_dark else "light"
+    group_slug = group.replace("_", "-")
     icon_name = (
-        f"sheng-bypass-{theme_tag}-{group}"
-        if full_ring
-        else f"sheng-bypass-{theme_tag}-{group}-{pct_bucket}"
+        f"sheng-bypass-{theme_tag}-{group_slug}"
+        if full_ring and group == "bypass"
+        else f"sheng-bypass-{theme_tag}-{group_slug}-{pct_bucket}"
     )
     return {
         "group": group,
         "glyph": glyph,
         "full_ring": full_ring,
-        "dashed": dashed,
         "pct": pct_bucket,
         "color_hex": color_hex,
         "color_rgb": color_rgb,
@@ -272,6 +289,8 @@ def render_tray_icon_svg(
     *,
     prefer_dark: bool = True,
     bat_status: str | None = None,
+    usb_online: bool | None = None,
+    bat_current_ma: float | None = None,
     prev_group: str | None = None,
 ) -> str:
     """Render a crisp 24x24 vector SVG tray icon (D2 ring gauge) for Denial / HiDPI bars."""
@@ -280,17 +299,17 @@ def render_tray_icon_svg(
         capacity_pct,
         prefer_dark=prefer_dark,
         bat_status=bat_status,
+        usb_online=usb_online,
+        bat_current_ma=bat_current_ma,
         prev_group=prev_group,
     )
     color = spec["color_hex"]
     sweep = _ring_arc_sweep(spec["pct"], spec["full_ring"])
-    dash_attr = ' stroke-dasharray="3.0 2.8"' if spec["dashed"] else ""
 
     if sweep >= 2.0 * math.pi - 1e-4:
-        rotate_attr = ' transform="rotate(-90 12 12)"' if spec["dashed"] else ""
         arc_el = (
             f'  <circle cx="12" cy="12" r="9.4" fill="none" stroke="{color}" '
-            f'stroke-width="2.6" stroke-linecap="round"{dash_attr}{rotate_attr}/>'
+            'stroke-width="2.6" stroke-linecap="round"/>'
         )
     else:
         end_a = -math.pi / 2.0 + sweep
@@ -299,7 +318,7 @@ def render_tray_icon_svg(
         large_arc = 1 if sweep > math.pi else 0
         arc_el = (
             f'  <path d="M 12 2.6 A 9.4 9.4 0 {large_arc} 1 {x1:.3f} {y1:.3f}" '
-            f'fill="none" stroke="{color}" stroke-width="2.6" stroke-linecap="round"{dash_attr}/>'
+            f'fill="none" stroke="{color}" stroke-width="2.6" stroke-linecap="round"/>'
         )
 
     glyph = spec["glyph"]
@@ -316,11 +335,6 @@ def render_tray_icon_svg(
         glyph_els = (
             f'  <path d="M 13.116 6.048 L 8.032 12.620 H 11.690 '
             f'L 10.636 17.952 L 15.968 11.256 H 12.248 Z" fill="{color}"/>'
-        )
-    elif glyph == "exclaim":
-        glyph_els = (
-            f'  <rect x="10.946" y="7.040" width="2.108" height="6.324" rx="0.992" fill="{color}"/>\n'
-            f'  <circle cx="12" cy="15.596" r="1.24" fill="{color}"/>'
         )
     else:  # dot
         glyph_els = f'  <circle cx="12" cy="12" r="3.0" fill="{color}"/>'
@@ -352,6 +366,8 @@ def render_tray_icon_argb32(
     *,
     prefer_dark: bool = True,
     bat_status: str | None = None,
+    usb_online: bool | None = None,
+    bat_current_ma: float | None = None,
     prev_group: str | None = None,
 ) -> bytes:
     """Render a crisp D2 ring-gauge Cairo fallback pixmap and return big-endian ARGB32 bytes."""
@@ -360,6 +376,8 @@ def render_tray_icon_argb32(
         capacity_pct,
         prefer_dark=prefer_dark,
         bat_status=bat_status,
+        usb_online=usb_online,
+        bat_current_ma=bat_current_ma,
         prev_group=prev_group,
     )
     r, g, b = spec["color_rgb"]
@@ -382,12 +400,9 @@ def render_tray_icon_argb32(
     sweep = _ring_arc_sweep(spec["pct"], spec["full_ring"])
     start_a = -math.pi / 2.0
     cr.set_line_cap(cairo.LINE_CAP_ROUND)
-    if spec["dashed"]:
-        cr.set_dash([3.0 * u, 2.8 * u])
     cr.set_source_rgba(r, g, b, 1.0)
     cr.arc(cx, cy, rad, start_a, start_a + sweep)
     cr.stroke()
-    cr.set_dash([])
 
     # Center glyph matching SVG geometry 1:1
     cr.set_source_rgba(r, g, b, 1.0)
@@ -423,15 +438,6 @@ def render_tray_icon_argb32(
         cr.line_to(6.4, -1.2)
         cr.line_to(0.4, -1.2)
         cr.close_path()
-        cr.fill()
-        cr.restore()
-    elif glyph == "exclaim":
-        cr.save()
-        cr.translate(cx, cy)
-        cr.scale(0.62 * u, 0.62 * u)
-        _cairo_rrect(cr, -1.7, -8.0, 3.4, 10.2, 1.6)
-        cr.fill()
-        cr.arc(0.0, 5.8, 2.0, 0.0, 2.0 * math.pi)
         cr.fill()
         cr.restore()
     else:  # dot
@@ -692,18 +698,24 @@ class BypassTrayDaemon:
     ) -> tuple[str, dict[str, Any]]:
         """Debounce transient current-only icon flips while keeping mode/USB changes instant."""
         vcode = str(st.get("verdict_code", "DISCHARGING"))
-        cap = st.get("battery", {}).get("capacity_pct")
-        bat_status = st.get("battery", {}).get("status")
+        bat = st.get("battery", {})
+        usb = st.get("usb", {})
+        cap = bat.get("capacity_pct")
+        bat_status = bat.get("status")
+        bat_ma = bat.get("current_ma")
+        usb_online = usb.get("online")
         hw_key = (
             bool(st.get("kernel_supported")),
             st.get("charge_behaviour"),
-            st.get("usb", {}).get("online"),
+            usb_online,
         )
         raw_spec = _resolve_tray_visual(
             vcode,
             cap,
             prefer_dark=prefer_dark,
             bat_status=bat_status,
+            usb_online=usb_online,
+            bat_current_ma=bat_ma,
             prev_group=self._icon_group or None,
         )
         candidate_group = raw_spec["group"]
@@ -721,7 +733,7 @@ class BypassTrayDaemon:
             self._pending_group_ticks = 0
             return vcode, raw_spec
 
-        # Current-only oscillation (e.g. charging <-> supplementing on marginal USB power):
+        # Current-only oscillation (e.g. charging <-> drain on marginal USB power):
         # require consecutive ticks before switching the icon group.
         if self._pending_group == candidate_group:
             self._pending_group_ticks += 1
@@ -738,10 +750,9 @@ class BypassTrayDaemon:
         # Hold the previous visual group while waiting for stability, keeping SOC arc fresh.
         held_vcode = {
             "bypass": "ACTIVE",
-            "supplementing": "SUPPLEMENTING",
+            "bypass_drain": "SUPPLEMENTING",
             "charging": "CHARGING",
-            "armed": "ARMED",
-            "error": "INHIBIT_MISMATCH",
+            "charging_drain": "DISCHARGING_USB",
             "battery": "DISCHARGING",
         }.get(self._icon_group, vcode)
         held_spec = _resolve_tray_visual(
@@ -749,6 +760,8 @@ class BypassTrayDaemon:
             cap,
             prefer_dark=prefer_dark,
             bat_status=bat_status,
+            usb_online=usb_online,
+            bat_current_ma=bat_ma,
             prev_group=self._icon_group,
         )
         return held_vcode, held_spec
@@ -765,8 +778,12 @@ class BypassTrayDaemon:
         self._status = st
 
         vcode = str(st.get("verdict_code", "DISCHARGING"))
-        cap = st.get("battery", {}).get("capacity_pct")
-        bat_status = st.get("battery", {}).get("status")
+        bat = st.get("battery", {})
+        usb = st.get("usb", {})
+        cap = bat.get("capacity_pct")
+        bat_status = bat.get("status")
+        bat_ma = bat.get("current_ma")
+        usb_online = usb.get("online")
         prefer_dark = bool(read_denial_theme().get("prefer_dark", True))
         icon_vcode, spec = self._stabilize_icon_vcode(st, prefer_dark=prefer_dark)
         sig = (spec["theme_tag"], spec["group"], int(spec["pct"]))
@@ -776,6 +793,8 @@ class BypassTrayDaemon:
                 cap,
                 prefer_dark=prefer_dark,
                 bat_status=bat_status,
+                usb_online=usb_online,
+                bat_current_ma=bat_ma,
                 prev_group=self._icon_group or None,
             )
             if self._ensure_svg_icon(spec["icon_name"], svg_text):
@@ -790,6 +809,8 @@ class BypassTrayDaemon:
                 self._icon_size,
                 prefer_dark=prefer_dark,
                 bat_status=bat_status,
+                usb_online=usb_online,
+                bat_current_ma=bat_ma,
                 prev_group=self._icon_group or None,
             )
             self._icon_sig = sig
