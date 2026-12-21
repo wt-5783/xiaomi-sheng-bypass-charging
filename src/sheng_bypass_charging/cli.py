@@ -24,6 +24,7 @@ from .core import (
     load_prefs,
     parse_bracketed_enum,
     parse_limit_arg,
+    read_denial_bypass_state,
     read_int_optional,
     read_text_optional,
     recover_fixed_pd_9v,
@@ -128,6 +129,13 @@ def cmd_status(args: argparse.Namespace) -> int:
         else "disabled"
     )
     print(f"Auto-bypass: {auto_str}")
+    denial_bypass = data.get("denial_bypass", {})
+    if denial_bypass.get("active"):
+        modes = ", ".join(denial_bypass.get("modes") or ["bypass"])
+        print(
+            f"Denial warn: {_c('1;33', f'Denial built-in bypass charging is ON ({modes})')} "
+            "(turn it off in Denial Settings -> Power -> Battery and charging to avoid conflicts)"
+        )
     return 0
 
 
@@ -411,6 +419,17 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         "Desktop",
         f"{env_info['desktop']} (Wayland={'yes' if env_info['wayland_available'] else 'no'})",
     )
+    denial_bypass = read_denial_bypass_state()
+    if denial_bypass.get("active"):
+        modes = ", ".join(denial_bypass.get("modes") or ["bypass"])
+        report(
+            "WARN",
+            "Denial bypass",
+            f"built-in bypass is enabled ({modes}); turn it off in Denial Settings -> Power -> "
+            "Battery and charging when using sheng-bypass-charging as primary",
+        )
+    elif denial_bypass.get("present") or env_info["is_denial"]:
+        report("OK", "Denial bypass", "built-in bypass is off (no conflict)")
     android_parts = []
     if env_info["droidloom_installed"]:
         android_parts.append(f"Droidloom ({'running' if env_info['droidloom_running'] else 'stopped'})")

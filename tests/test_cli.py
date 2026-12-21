@@ -68,6 +68,7 @@ class ShengBypassCLITest(unittest.TestCase):
         env["SHENG_BYPASS_CHARGING_XIAOMI_DIR"] = str(self.xm)
         env["SHENG_BYPASS_CHARGING_CONFIG"] = str(self.cfg)
         env["SHENG_BYPASS_CHARGING_PREFS"] = str(self.root / "prefs.json")
+        env["SHENG_BYPASS_CHARGING_DENIAL_SETTINGS"] = str(self.root / "denial-settings.json")
         return subprocess.run(
             [sys.executable, str(CLI_PATH), *args],
             env=env,
@@ -301,6 +302,33 @@ class ShengBypassCLITest(unittest.TestCase):
         self.assertEqual(res_boot.returncode, 0, res_boot.stderr)
         self.assertEqual((self.bat / "charge_control_end_threshold").read_text().strip(), "95")
         self.assertEqual((self.bat / "charge_behaviour").read_text().strip(), "inhibit-charge-awake")
+
+    def test_denial_bypass_conflict_detection_readonly(self) -> None:
+        denial_cfg = self.root / "denial-settings.json"
+        original = json.dumps({"charging": {"bypass": True, "bypassForApps": False}}, indent=2) + "\n"
+        self._write(denial_cfg, original)
+
+        res_json = self.run_cli("status", "--json")
+        self.assertEqual(res_json.returncode, 0, res_json.stderr)
+        data = json.loads(res_json.stdout)
+        self.assertTrue(data["denial_bypass"]["active"])
+        self.assertEqual(data["denial_bypass"]["modes"], ["bypass"])
+
+        res_txt = self.run_cli("status")
+        self.assertEqual(res_txt.returncode, 0, res_txt.stderr)
+        self.assertIn("Denial warn", res_txt.stdout)
+
+        res_doc = self.run_cli("doctor")
+        self.assertEqual(res_doc.returncode, 0, res_doc.stderr)
+        self.assertIn("[WARN] Denial bypass", res_doc.stdout)
+        # Strictly read-only: Denial settings file must never be altered
+        self.assertEqual(denial_cfg.read_text(encoding="utf-8"), original)
+
+        # Turning Denial bypass off clears conflict warning cleanly
+        self._write(denial_cfg, json.dumps({"charging": {"bypass": False}}))
+        res_doc_off = self.run_cli("doctor")
+        self.assertEqual(res_doc_off.returncode, 0, res_doc_off.stderr)
+        self.assertIn("[OK  ] Denial bypass", res_doc_off.stdout)
 
 
 if __name__ == "__main__":

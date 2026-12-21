@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 from typing import Any
 
@@ -32,6 +33,7 @@ from .core import (  # noqa: E402
     collect_status,
     get_paths,
     load_prefs,
+    read_denial_theme,
     recover_fixed_pd_9v,
     remember_charge_state,
     restore_remembered_state_if_needed,
@@ -164,82 +166,246 @@ ID_OPEN_GUI = 40
 ID_QUIT = 41
 
 
-def render_tray_icon_argb32(vcode: str, capacity_pct: int | None, size: int = 48) -> bytes:
-    """Render a crisp Denial-styled vector tray icon and return big-endian ARGB32 bytes."""
+TRAY_PIXMAP_SIZE = 36
+
+# Ring-gauge (D2) tray icon palettes:
+#   - Both manual bypass (ACTIVE) and charge-limit bypass (LIMIT_ACTIVE) unify as emerald full ring + plug.
+#   - Battery supplementing (SUPPLEMENTING / DISCHARGING_USB) uses orange SOC ring + plug.
+#   - Charging uses amber SOC ring + lightning bolt.
+#   - Armed uses cyan dashed SOC ring + plug.
+#   - Errors (INHIBIT_MISMATCH / UNPATCHED) use red full ring + exclamation mark.
+_RING_PALETTE_DARK: dict[str, tuple[str, tuple[float, float, float]]] = {
+    "bypass": ("#34da99", (0.204, 0.855, 0.600)),
+    "supplementing": ("#fd8a36", (0.992, 0.541, 0.212)),
+    "charging": ("#fcc12a", (0.988, 0.757, 0.165)),
+    "armed": ("#4fccfa", (0.310, 0.800, 0.980)),
+    "error": ("#f87171", (0.973, 0.443, 0.443)),
+    "idle": ("#e0e8f3", (0.878, 0.910, 0.953)),
+    "battery": ("#e0e8f3", (0.878, 0.910, 0.953)),
+}
+
+_RING_PALETTE_LIGHT: dict[str, tuple[str, tuple[float, float, float]]] = {
+    "bypass": ("#0ca66f", (0.047, 0.651, 0.435)),
+    "supplementing": ("#df5d11", (0.875, 0.365, 0.067)),
+    "charging": ("#d98606", (0.851, 0.525, 0.024)),
+    "armed": ("#058bd1", (0.020, 0.545, 0.820)),
+    "error": ("#dc2626", (0.863, 0.149, 0.149)),
+    "idle": ("#334155", (0.200, 0.255, 0.333)),
+    "battery": ("#334155", (0.200, 0.255, 0.333)),
+}
+
+
+def _resolve_tray_visual(
+    vcode: str,
+    capacity_pct: int | None,
+    *,
+    prefer_dark: bool = True,
+) -> dict[str, Any]:
+    """Map verdict code & SOC to a unified D2 ring-gauge visual descriptor."""
+    if vcode in ("ACTIVE", "LIMIT_ACTIVE"):
+        group, glyph, full_ring, dashed = "bypass", "plug", True, False
+    elif vcode in ("SUPPLEMENTING", "DISCHARGING_USB"):
+        group, glyph, full_ring, dashed = "supplementing", "plug", False, False
+    elif vcode == "CHARGING":
+        group, glyph, full_ring, dashed = "charging", "bolt", False, False
+    elif vcode == "ARMED":
+        group, glyph, full_ring, dashed = "armed", "plug", False, True
+    elif vcode in ("INHIBIT_MISMATCH", "UNPATCHED"):
+        group, glyph, full_ring, dashed = "error", "exclaim", True, False
+    elif vcode in ("FULL", "IDLE"):
+        group, glyph, full_ring, dashed = "idle", "plug", True, False
+    else:
+        group, glyph, full_ring, dashed = "battery", "dot", False, False
+
+    raw_pct = capacity_pct if isinstance(capacity_pct, int) else 50
+    clamped_pct = max(0, min(100, raw_pct))
+    pct_bucket = 100 if full_ring else int(round(clamped_pct / 5.0) * 5)
+    pct_bucket = max(0, min(100, pct_bucket))
+
+    palette = _RING_PALETTE_DARK if prefer_dark else _RING_PALETTE_LIGHT
+    color_hex, color_rgb = palette[group]
+    theme_tag = "dark" if prefer_dark else "light"
+    icon_name = (
+        f"sheng-bypass-{theme_tag}-{group}"
+        if full_ring
+        else f"sheng-bypass-{theme_tag}-{group}-{pct_bucket}"
+    )
+    return {
+        "group": group,
+        "glyph": glyph,
+        "full_ring": full_ring,
+        "dashed": dashed,
+        "pct": pct_bucket,
+        "color_hex": color_hex,
+        "color_rgb": color_rgb,
+        "theme_tag": theme_tag,
+        "icon_name": icon_name,
+    }
+
+
+def _ring_arc_sweep(pct: int, full_ring: bool) -> float:
+    """Compute clockwise sweep angle in radians with round end-cap compensation."""
+    if full_ring or pct >= 100:
+        return 2.0 * math.pi
+    frac = max(0.08, min(1.0, pct / 100.0))
+    cap_pad = (2.6 / 9.4) * 0.95
+    return max(0.18, frac * (2.0 * math.pi - cap_pad))
+
+
+def render_tray_icon_svg(
+    vcode: str,
+    capacity_pct: int | None,
+    *,
+    prefer_dark: bool = True,
+) -> str:
+    """Render a crisp 24x24 vector SVG tray icon (D2 ring gauge) for Denial / HiDPI bars."""
+    spec = _resolve_tray_visual(vcode, capacity_pct, prefer_dark=prefer_dark)
+    color = spec["color_hex"]
+    sweep = _ring_arc_sweep(spec["pct"], spec["full_ring"])
+    dash_attr = ' stroke-dasharray="3.0 2.8"' if spec["dashed"] else ""
+
+    if sweep >= 2.0 * math.pi - 1e-4:
+        rotate_attr = ' transform="rotate(-90 12 12)"' if spec["dashed"] else ""
+        arc_el = (
+            f'  <circle cx="12" cy="12" r="9.4" fill="none" stroke="{color}" '
+            f'stroke-width="2.6" stroke-linecap="round"{dash_attr}{rotate_attr}/>'
+        )
+    else:
+        end_a = -math.pi / 2.0 + sweep
+        x1 = 12.0 + 9.4 * math.cos(end_a)
+        y1 = 12.0 + 9.4 * math.sin(end_a)
+        large_arc = 1 if sweep > math.pi else 0
+        arc_el = (
+            f'  <path d="M 12 2.6 A 9.4 9.4 0 {large_arc} 1 {x1:.3f} {y1:.3f}" '
+            f'fill="none" stroke="{color}" stroke-width="2.6" stroke-linecap="round"{dash_attr}/>'
+        )
+
+    glyph = spec["glyph"]
+    if glyph == "plug":
+        glyph_els = (
+            f'  <rect x="9.448" y="6.864" width="1.392" height="3.016" rx="0.64" fill="{color}"/>\n'
+            f'  <rect x="13.160" y="6.864" width="1.392" height="3.016" rx="0.64" fill="{color}"/>\n'
+            f'  <path d="M 8.404 9.648 H 15.596 V 11.272 '
+            f'C 15.596 13.940 13.972 15.332 12.000 15.332 '
+            f'C 10.028 15.332 8.404 13.940 8.404 11.272 Z" fill="{color}"/>\n'
+            f'  <rect x="11.130" y="14.752" width="1.740" height="2.900" rx="0.81" fill="{color}"/>'
+        )
+    elif glyph == "bolt":
+        glyph_els = (
+            f'  <path d="M 13.116 6.048 L 8.032 12.620 H 11.690 '
+            f'L 10.636 17.952 L 15.968 11.256 H 12.248 Z" fill="{color}"/>'
+        )
+    elif glyph == "exclaim":
+        glyph_els = (
+            f'  <rect x="10.946" y="7.040" width="2.108" height="6.324" rx="0.992" fill="{color}"/>\n'
+            f'  <circle cx="12" cy="15.596" r="1.24" fill="{color}"/>'
+        )
+    else:  # dot
+        glyph_els = f'  <circle cx="12" cy="12" r="3.0" fill="{color}"/>'
+
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="36" height="36">\n'
+        f'  <circle cx="12" cy="12" r="9.4" fill="none" stroke="{color}" '
+        'stroke-opacity="0.24" stroke-width="2.6"/>\n'
+        f"{arc_el}\n"
+        f"{glyph_els}\n"
+        "</svg>\n"
+    )
+
+
+def _cairo_rrect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
+    r = min(r, w / 2.0, h / 2.0)
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2.0, 0.0)
+    cr.arc(x + w - r, y + h - r, r, 0.0, math.pi / 2.0)
+    cr.arc(x + r, y + h - r, r, math.pi / 2.0, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3.0 * math.pi / 2.0)
+    cr.close_path()
+
+
+def render_tray_icon_argb32(
+    vcode: str,
+    capacity_pct: int | None,
+    size: int = TRAY_PIXMAP_SIZE,
+    *,
+    prefer_dark: bool = True,
+) -> bytes:
+    """Render a crisp D2 ring-gauge Cairo fallback pixmap and return big-endian ARGB32 bytes."""
+    spec = _resolve_tray_visual(vcode, capacity_pct, prefer_dark=prefer_dark)
+    r, g, b = spec["color_rgb"]
+    u = size / 24.0
+    cx, cy = 12.0 * u, 12.0 * u
+    rad = 9.4 * u
+    lw = 2.6 * u
+
     surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
     cr = cairo.Context(surface)
     cr.set_antialias(cairo.ANTIALIAS_BEST)
 
-    color_map = {
-        "ACTIVE": (0.204, 0.827, 0.600),        # emerald
-        "LIMIT_ACTIVE": (0.220, 0.741, 0.973),  # cyan
-        "ARMED": (0.220, 0.741, 0.973),         # cyan
-        "SUPPLEMENTING": (0.984, 0.573, 0.235), # orange
-        "CHARGING": (0.984, 0.749, 0.141),      # amber
-        "INHIBIT_MISMATCH": (0.973, 0.443, 0.443),
-        "UNPATCHED": (0.973, 0.443, 0.443),     # red
-    }
-    r, g, b = color_map.get(vcode, (0.88, 0.91, 0.95))
-
-    # Subtle translucent pill backdrop when bypass is actively protecting battery
-    if vcode in ("ACTIVE", "LIMIT_ACTIVE"):
-        cr.set_source_rgba(r, g, b, 0.18)
-        cr.arc(size / 2, size / 2, size * 0.46, 0, 2 * math.pi)
-        cr.fill()
-
-    # Horizontal rounded battery shell
-    bx, by, bw, bh = size * 0.12, size * 0.27, size * 0.68, size * 0.46
-    rad = size * 0.09
-    cr.new_sub_path()
-    cr.arc(bx + bw - rad, by + rad, rad, -math.pi / 2, 0)
-    cr.arc(bx + bw - rad, by + bh - rad, rad, 0, math.pi / 2)
-    cr.arc(bx + rad, by + bh - rad, rad, math.pi / 2, math.pi)
-    cr.arc(bx + rad, by + rad, rad, math.pi, 3 * math.pi / 2)
-    cr.close_path()
-    cr.set_line_width(size * 0.075)
-    cr.set_source_rgba(r, g, b, 0.96)
+    # Subtle outer track ring
+    cr.set_line_width(lw)
+    cr.set_source_rgba(r, g, b, 0.24)
+    cr.arc(cx, cy, rad, 0.0, 2.0 * math.pi)
     cr.stroke()
 
-    # Battery positive terminal nub
-    nx = bx + bw + size * 0.03
-    ny = by + bh * 0.28
-    nw = size * 0.065
-    nh = bh * 0.44
-    cr.rectangle(nx, ny, nw, nh)
-    cr.fill()
+    # Active ring arc
+    sweep = _ring_arc_sweep(spec["pct"], spec["full_ring"])
+    start_a = -math.pi / 2.0
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    if spec["dashed"]:
+        cr.set_dash([3.0 * u, 2.8 * u])
+    cr.set_source_rgba(r, g, b, 1.0)
+    cr.arc(cx, cy, rad, start_a, start_a + sweep)
+    cr.stroke()
+    cr.set_dash([])
 
-    if vcode in ("ACTIVE", "LIMIT_ACTIVE", "SUPPLEMENTING"):
-        # Clean horizontal direct-pass arrow / shield bar through battery center
-        cy = by + bh / 2.0
-        cr.set_line_width(size * 0.075)
-        cr.set_line_cap(cairo.LINE_CAP_ROUND)
-        cr.set_source_rgba(r, g, b, 1.0)
-        cr.move_to(bx + bw * 0.20, cy)
-        cr.line_to(bx + bw * 0.72, cy)
-        cr.stroke()
-        # Arrowhead
-        cr.move_to(bx + bw * 0.56, cy - bh * 0.22)
-        cr.line_to(bx + bw * 0.75, cy)
-        cr.line_to(bx + bw * 0.56, cy + bh * 0.22)
-        cr.stroke()
-    elif vcode == "CHARGING":
-        # Crisp lightning bolt inside battery
-        cx, cy = bx + bw * 0.50, by + bh * 0.50
-        cr.move_to(cx + size * 0.04, by + bh * 0.14)
-        cr.line_to(cx - size * 0.09, cy + size * 0.02)
-        cr.line_to(cx + size * 0.01, cy + size * 0.02)
-        cr.line_to(cx - size * 0.05, by + bh * 0.86)
-        cr.line_to(cx + size * 0.10, cy - size * 0.03)
-        cr.line_to(cx - size * 0.01, cy - size * 0.03)
+    # Center glyph matching SVG geometry 1:1
+    cr.set_source_rgba(r, g, b, 1.0)
+    glyph = spec["glyph"]
+    if glyph == "plug":
+        cr.save()
+        cr.translate(12.0 * u, 12.2 * u)
+        cr.scale(0.58 * u, 0.58 * u)
+        _cairo_rrect(cr, -4.4, -9.2, 2.4, 5.2, 1.1)
+        cr.fill()
+        _cairo_rrect(cr, 2.0, -9.2, 2.4, 5.2, 1.1)
+        cr.fill()
+        cr.new_sub_path()
+        cr.move_to(-6.2, -4.4)
+        cr.line_to(6.2, -4.4)
+        cr.line_to(6.2, -1.6)
+        cr.curve_to(6.2, 3.0, 3.4, 5.4, 0.0, 5.4)
+        cr.curve_to(-3.4, 5.4, -6.2, 3.0, -6.2, -1.6)
         cr.close_path()
         cr.fill()
-    else:
-        # Proportional charge bar inside battery
-        pct = max(0, min(100, capacity_pct if capacity_pct is not None else 50))
-        inner_pad = size * 0.085
-        fill_w = max(size * 0.04, (bw - inner_pad * 2) * (pct / 100.0))
-        cr.set_source_rgba(r, g, b, 0.85)
-        cr.rectangle(bx + inner_pad, by + inner_pad, fill_w, bh - inner_pad * 2)
+        _cairo_rrect(cr, -1.5, 4.4, 3.0, 5.0, 1.4)
+        cr.fill()
+        cr.restore()
+    elif glyph == "bolt":
+        cr.save()
+        cr.translate(cx, cy)
+        cr.scale(0.62 * u, 0.62 * u)
+        cr.new_sub_path()
+        cr.move_to(1.8, -9.6)
+        cr.line_to(-6.4, 1.0)
+        cr.line_to(-0.5, 1.0)
+        cr.line_to(-2.2, 9.6)
+        cr.line_to(6.4, -1.2)
+        cr.line_to(0.4, -1.2)
+        cr.close_path()
+        cr.fill()
+        cr.restore()
+    elif glyph == "exclaim":
+        cr.save()
+        cr.translate(cx, cy)
+        cr.scale(0.62 * u, 0.62 * u)
+        _cairo_rrect(cr, -1.7, -8.0, 3.4, 10.2, 1.6)
+        cr.fill()
+        cr.arc(0.0, 5.8, 2.0, 0.0, 2.0 * math.pi)
+        cr.fill()
+        cr.restore()
+    else:  # dot
+        cr.arc(cx, cy, 3.0 * u, 0.0, 2.0 * math.pi)
         cr.fill()
 
     surface.flush()
@@ -282,17 +448,24 @@ class BypassTrayDaemon:
         self._name_owner_sub: int | None = None
         self._menu_revision = 1
         self._status: dict[str, Any] = {}
+        self._icon_size = TRAY_PIXMAP_SIZE
         self._icon_bytes = b""
-        self._icon_sig: tuple[str, int] = ("", -1)
+        self._icon_name = ""
+        self._icon_theme_path = ""
+        self._icon_sig: tuple[str, str, int] = ("", "", -1)
+        self._icon_dir = self._resolve_icon_cache_dir()
 
         self._wl_monitor = ForeignToplevelMonitor()
         self._wl_watch_id: int | None = None
         self._auto_ctrl = AutoBypassController(on_state_change=self._on_auto_state_change)
+        self._user_interacted = False
+        self._post_login_restore_id: int | None = None
 
     def start(self) -> None:
         bat_dir, _, config_path = get_paths()
         restore_remembered_state_if_needed(bat_dir, config_path)
         self._refresh_status_and_icon(emit=False)
+        self._post_login_restore_id = GLib.timeout_add_seconds(3, self._on_post_login_restore)
         self._connect_wayland()
         self.conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self._export_objects()
@@ -316,6 +489,9 @@ class BypassTrayDaemon:
         GLib.timeout_add_seconds(2, self._on_tick)
 
     def stop(self) -> None:
+        if self._post_login_restore_id is not None:
+            GLib.source_remove(self._post_login_restore_id)
+            self._post_login_restore_id = None
         if self._wl_watch_id is not None:
             GLib.source_remove(self._wl_watch_id)
             self._wl_watch_id = None
@@ -364,6 +540,15 @@ class BypassTrayDaemon:
             waydroid_session_active=waydroid_active,
             status=self._status,
         )
+
+    def _on_post_login_restore(self) -> bool:
+        self._post_login_restore_id = None
+        if self._user_interacted or self._auto_ctrl.owned_by_auto:
+            return False
+        bat_dir, _, config_path = get_paths()
+        if restore_remembered_state_if_needed(bat_dir, config_path):
+            self._refresh_status_and_icon(emit=True)
+        return False
 
     def _on_tick(self) -> bool:
         if not self._wl_monitor.supported:
@@ -441,6 +626,30 @@ class BypassTrayDaemon:
             except GLib.Error:
                 continue
 
+    @staticmethod
+    def _resolve_icon_cache_dir() -> Path:
+        base = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        if base and Path(base).is_dir():
+            return Path(base) / "xiaomi-sheng-bypass-charging" / "icons"
+        return Path(tempfile.gettempdir()) / f"xiaomi-sheng-bypass-charging-icons-{os.getuid()}"
+
+    def _ensure_svg_icon(self, icon_name: str, svg_text: str) -> bool:
+        try:
+            self._icon_dir.mkdir(parents=True, exist_ok=True)
+            target = self._icon_dir / f"{icon_name}.svg"
+            if target.is_file():
+                try:
+                    if target.read_text(encoding="utf-8") == svg_text:
+                        return True
+                except OSError:
+                    pass
+            tmp = target.with_suffix(".svg.tmp")
+            tmp.write_text(svg_text, encoding="utf-8")
+            tmp.replace(target)
+            return True
+        except OSError:
+            return False
+
     def _refresh_status_and_icon(self, *, emit: bool) -> None:
         bat_dir, usb_dir, config_path = get_paths()
         prev_vcode = self._status.get("verdict_code")
@@ -454,10 +663,24 @@ class BypassTrayDaemon:
 
         vcode = str(st.get("verdict_code", "DISCHARGING"))
         cap = st.get("battery", {}).get("capacity_pct")
-        bucket = (cap // 10) * 10 if isinstance(cap, int) else -1
-        if (vcode, bucket) != self._icon_sig or not self._icon_bytes:
-            self._icon_bytes = render_tray_icon_argb32(vcode, cap, 48)
-            self._icon_sig = (vcode, bucket)
+        prefer_dark = bool(read_denial_theme().get("prefer_dark", True))
+        spec = _resolve_tray_visual(vcode, cap, prefer_dark=prefer_dark)
+        sig = (spec["theme_tag"], spec["group"], int(spec["pct"]))
+        if sig != self._icon_sig or not self._icon_bytes:
+            svg_text = render_tray_icon_svg(vcode, cap, prefer_dark=prefer_dark)
+            if self._ensure_svg_icon(spec["icon_name"], svg_text):
+                self._icon_name = spec["icon_name"]
+                self._icon_theme_path = str(self._icon_dir)
+            else:
+                self._icon_name = ""
+                self._icon_theme_path = ""
+            self._icon_bytes = render_tray_icon_argb32(
+                vcode,
+                cap,
+                self._icon_size,
+                prefer_dark=prefer_dark,
+            )
+            self._icon_sig = sig
             if emit:
                 self._emit_sni_signal("NewIcon")
 
@@ -527,10 +750,14 @@ class BypassTrayDaemon:
             return GLib.Variant("s", self._title_summary())
         if prop == "Status":
             return GLib.Variant("s", "Active")
-        if prop in ("IconName", "IconThemePath", "AttentionIconName", "OverlayIconName"):
+        if prop == "IconName":
+            return GLib.Variant("s", self._icon_name)
+        if prop == "IconThemePath":
+            return GLib.Variant("s", self._icon_theme_path)
+        if prop in ("AttentionIconName", "OverlayIconName"):
             return GLib.Variant("s", "")
         if prop == "IconPixmap":
-            return GLib.Variant("a(iiay)", [(48, 48, self._icon_bytes)])
+            return GLib.Variant("a(iiay)", [(self._icon_size, self._icon_size, self._icon_bytes)])
         if prop in ("AttentionIconPixmap", "OverlayIconPixmap"):
             return GLib.Variant("a(iiay)", [])
         if prop == "Menu":
@@ -571,6 +798,7 @@ class BypassTrayDaemon:
             pass
 
     def _quick_toggle(self) -> None:
+        self._user_interacted = True
         bat_dir, _, config_path = get_paths()
         beh = self._status.get("charge_behaviour") or "auto"
         prefs = load_prefs()
@@ -836,6 +1064,7 @@ class BypassTrayDaemon:
         return False
 
     def _activate_menu_id(self, item_id: int) -> None:
+        self._user_interacted = True
         bat_dir, _, config_path = get_paths()
         try:
             if item_id == ID_MODE_AUTO:

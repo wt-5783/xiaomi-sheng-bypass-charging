@@ -35,14 +35,19 @@ Hardware bypass charging (`charge_behaviour`), SOC charge limiting (`charge_cont
   - 内置**实时硬件供电路径动画图**（USB-C → PM8550B Buck → 整机 / 电池组），一眼区分「硬件旁路直供（~0 mA）」「充电中」「上限保护旁路」「旁路补电」状态。
   - 默认开启**自动记忆模式与充电上限**：通过 GUI、顶栏托盘或 CLI 调整电量上限或切换旁路模式后自动写入 `/etc/xiaomi-sheng-bypass-charging.conf`（`wheel`/`sudo`/`plugdev` 组免弹窗）与用户偏好，重启自动恢复；临时运行（`run`、`--temporary` 与游戏自动旁路）不会覆盖记忆值。
 - **Denial 顶栏原生托盘与后台守护（`sheng-bypass-charging-tray`）**
-  - 纯 `Gio.DBus` + Cairo 动态矢量图标实现 `StatusNotifierItem` 与 `com.canonical.dbusmenu`（无 GTK3 依赖），原生融入 Denial 顶栏磨砂玻璃菜单：
+  - 纯 `Gio.DBus` + **纯矢量 SVG**（`IconName` / `IconThemePath` 自适应 Denial 深浅色主题，无 HiDPI 缩放模糊，并附 `36×36` Cairo 位图后备）实现 `StatusNotifierItem` 与 `com.canonical.dbusmenu`（无 GTK3 依赖），原生融入 Denial 顶栏磨砂玻璃菜单：
+    - **直观环形状态图标**：翡翠绿完整圆环 + 插头 = 硬件旁路直供（强制旁路与上限旁路统一）；橙环 + 插头 = 电池补电；琥珀进度环 + 闪电 = 正常充电；青色虚线环 + 插头 = 旁路待命；中性进度环 = 电池供电。
     - **左键**：打开/置顶控制中心
     - **中键**：一键开关硬件旁路并弹出 Denial 桌面通知
-    - **右键**：查看实时电流/功率、切换三种模式、调整 60%/80%/90%/100% 充电上限、开关 Android 自动旁路
+    - **右键**：查看实时电流/功率、切换三种模式、调整 60%/80%/90%/95%/100% 充电上限、开关 Android 自动旁路
 - **Waydroid & Droidloom 零轮询自动旁路**
   - 原生接入 Denial / Wayland 标准 `ext_foreign_toplevel_list_v1` 窗口协议（0% 空闲 CPU），精准识别正在打开的 **Waydroid** 与 **Droidloom** Android 窗口（不误判后台常驻的 `droidloomd`），同时支持 Steam (`steam_app_*`) / Gamescope 与自定义应用列表。
   - 打开游戏/Android 应用窗口自动切入硬件旁路降温；退出 3 秒后自动恢复原充电策略（若用户已手动开启旁路则不强行关闭）。
   - 在控制中心内置「一键旁路启动」按钮，可直接为 Droidloom / Waydroid 应用开启旁路并启动。
+- **与 Denial 0.7.6+ 内置「旁路供电」共存说明（无需修改 Denial）**
+  - Denial 0.7.6+ 在「设置 → 电源 → 电池与充电」中加入了纯用户态的「旁路供电」和 UPower「限制电池充电（固定 80%）」入口；在 `sheng` 上，它们底层仍依赖本项目提供的 `qcom_battmgr` 补丁（`0xdb` / `0x70`）和 udev 权限规则。
+  - **推荐以本项目作为主力控制**（支持 20%–99% 自由充电上限如 95% 停充转旁路、`inhibit-charge-awake` 休眠自动充电、Fixed-PD 9V 恢复以及 Waydroid/Droidloom 全量自动旁路）：只需在 Denial 设置中保持「旁路供电（立即 / 按应用）」与「限制电池充电」关闭，两者即可零冲突共存。
+  - 本项目**不会修改 Denial 的任何文件或配置**，仅以只读方式检测 Denial 旁路开关状态：若检测到 Denial 内置旁路同时开启，会在 `status`、`doctor` 与控制中心顶部给出提示；若 Denial 旁路处于关闭状态，托盘守护会在登录后自动确保记忆模式不被 `deniald` 启动重置覆盖。
 
 ---
 

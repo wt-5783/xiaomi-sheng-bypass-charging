@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import sys
@@ -17,6 +18,7 @@ from sheng_bypass_charging.core import (  # noqa: E402
     collect_status,
     decode_fixed_pdo,
     is_fixed_9v_pdo,
+    read_denial_bypass_state,
     read_denial_theme,
     remember_charge_state,
     restore_remembered_state_if_needed,
@@ -38,6 +40,7 @@ class WatcherTest(unittest.TestCase):
         self.usb.mkdir(parents=True)
         self.cfg = self.root / "etc" / "xiaomi-sheng-bypass-charging.conf"
         self.prefs_file = self.root / "prefs.json"
+        self.denial_settings = self.root / "denial-settings.json"
 
         self._write(self.bat / "charge_behaviour", "[auto] inhibit-charge inhibit-charge-awake\n")
         self._write(self.bat / "charge_control_end_threshold", "80\n")
@@ -58,11 +61,13 @@ class WatcherTest(unittest.TestCase):
                 "SHENG_BYPASS_CHARGING_SYSFS_ROOT",
                 "SHENG_BYPASS_CHARGING_CONFIG",
                 "SHENG_BYPASS_CHARGING_PREFS",
+                "SHENG_BYPASS_CHARGING_DENIAL_SETTINGS",
             )
         }
         os.environ["SHENG_BYPASS_CHARGING_SYSFS_ROOT"] = str(self.sysfs)
         os.environ["SHENG_BYPASS_CHARGING_CONFIG"] = str(self.cfg)
         os.environ["SHENG_BYPASS_CHARGING_PREFS"] = str(self.prefs_file)
+        os.environ["SHENG_BYPASS_CHARGING_DENIAL_SETTINGS"] = str(self.denial_settings)
 
     def tearDown(self) -> None:
         for k, v in self._old_env.items():
@@ -187,24 +192,112 @@ class WatcherTest(unittest.TestCase):
         finally:
             self.cfg.chmod(0o644)
 
+    def test_denial_login_reset_restore_and_yield_when_denial_active(self) -> None:
+        # User remembers MODE=inhibit-charge-awake + LIMIT=95 in boot config & prefs
+        remember_charge_state(
+            self.bat,
+            self.cfg,
+            mode="inhibit-charge-awake",
+            limit=95,
+            prefs_path=self.prefs_file,
+        )
+        self._write(self.bat / "charge_control_end_threshold", "95\n")
+        # Simulate deniald startup overwriting charge_behaviour back to auto while Denial bypass is OFF
+        self._write(self.bat / "charge_behaviour", "[auto] inhibit-charge inhibit-charge-awake\n")
+        self._write(self.denial_settings, json.dumps({"charging": {"bypass": False}}))
+
+        self.assertFalse(read_denial_bypass_state(self.denial_settings)["active"])
+        restored = restore_remembered_state_if_needed(
+            self.bat,
+            self.cfg,
+            prefs_path=self.prefs_file,
+            denial_settings_path=self.denial_settings,
+        )
+        self.assertTrue(restored)
+        self.assertEqual((self.bat / "charge_behaviour").read_text().strip(), "inhibit-charge-awake")
+
+        # When live sysfs already matches MODE=auto + LIMIT=95, restore is a no-op
+        remember_charge_state(self.bat, self.cfg, mode="auto", limit=95, prefs_path=self.prefs_file)
+        self._write(self.bat / "charge_behaviour", "[auto] inhibit-charge inhibit-charge-awake\n")
+        self.assertFalse(
+            restore_remembered_state_if_needed(
+                self.bat,
+                self.cfg,
+                prefs_path=self.prefs_file,
+                denial_settings_path=self.denial_settings,
+            )
+        )
+
+        # When Denial's own bypass switch IS enabled, restore yields instead of fighting Denial
+        remember_charge_state(
+            self.bat,
+            self.cfg,
+            mode="inhibit-charge-awake",
+            limit=95,
+            prefs_path=self.prefs_file,
+        )
+        self._write(self.bat / "charge_behaviour", "[auto] inhibit-charge inhibit-charge-awake\n")
+        self._write(self.denial_settings, json.dumps({"charging": {"bypassForApps": True}}))
+        self.assertTrue(read_denial_bypass_state(self.denial_settings)["active"])
+        self.assertFalse(
+            restore_remembered_state_if_needed(
+                self.bat,
+                self.cfg,
+                prefs_path=self.prefs_file,
+                denial_settings_path=self.denial_settings,
+            )
+        )
+        self.assertIn("[auto]", (self.bat / "charge_behaviour").read_text())
+
 
 class TrayAndMenuVariantTest(unittest.TestCase):
     def test_cairo_icon_and_dbusmenu_layout(self) -> None:
         try:
+            import xml.etree.ElementTree as ET
+
             import cairo  # noqa: F401
             import gi
 
             gi.require_version("GLib", "2.0")
             from gi.repository import GLib
-            from sheng_bypass_charging.tray import BypassTrayDaemon, render_tray_icon_argb32
+            from sheng_bypass_charging.tray import (
+                BypassTrayDaemon,
+                TRAY_PIXMAP_SIZE,
+                render_tray_icon_argb32,
+                render_tray_icon_svg,
+            )
         except Exception as exc:  # noqa: BLE001
             self.skipTest(f"GTK/Cairo/GLib bindings unavailable in CI: {exc}")
 
-        raw = render_tray_icon_argb32("ACTIVE", 85, 48)
-        self.assertEqual(len(raw), 48 * 48 * 4)
-        self.assertTrue(any(b != 0 for b in raw))
+        # Verify D2 ring-gauge SVG output across all states & dark/light palettes
+        svg_active = render_tray_icon_svg("ACTIVE", 55, prefer_dark=True)
+        svg_limit = render_tray_icon_svg("LIMIT_ACTIVE", 95, prefer_dark=True)
+        self.assertEqual(svg_active, svg_limit)  # D2: unified full emerald ring + plug
+        self.assertIn("#34da99", svg_active)
+
+        svg_supp = render_tray_icon_svg("SUPPLEMENTING", 85, prefer_dark=True)
+        self.assertIn("#fd8a36", svg_supp)
+        self.assertIn('x="9.448"', svg_supp)  # orange ring + plug (not exclamation mark)
+
+        for vcode in ("ACTIVE", "LIMIT_ACTIVE", "CHARGING", "SUPPLEMENTING", "ARMED", "DISCHARGING", "UNPATCHED"):
+            for dark in (True, False):
+                doc = render_tray_icon_svg(vcode, 65, prefer_dark=dark)
+                root_el = ET.fromstring(doc)
+                self.assertTrue(root_el.tag.endswith("svg"))
+
+        # Verify 36x36 HiDPI default and custom size Cairo fallback pixmaps
+        raw_default = render_tray_icon_argb32("ACTIVE", 85)
+        self.assertEqual(len(raw_default), TRAY_PIXMAP_SIZE * TRAY_PIXMAP_SIZE * 4)
+        self.assertTrue(any(b != 0 for b in raw_default))
+        raw_48 = render_tray_icon_argb32("CHARGING", 45, 48)
+        self.assertEqual(len(raw_48), 48 * 48 * 4)
 
         daemon = BypassTrayDaemon(GLib.MainLoop())
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            daemon._icon_dir = Path(tmp_dir)
+            self.assertTrue(daemon._ensure_svg_icon("sheng-bypass-dark-bypass", svg_active))
+            self.assertTrue((Path(tmp_dir) / "sheng-bypass-dark-bypass.svg").is_file())
+
         daemon._status = {
             "kernel_supported": True,
             "verdict_code": "ACTIVE",

@@ -556,6 +556,15 @@ class BypassWindow(Adw.ApplicationWindow):
         toolbar_view.add_top_bar(self._pd_5v_banner)
         self._pd_recovering = False
 
+        # Read-only warning banner when Denial's built-in bypass charging is also enabled
+        self._denial_conflict_banner = Adw.Banner(
+            title="检测到 Denial 内置旁路供电已开启，建议关闭以避免与本工具冲突",
+            button_label="打开 Denial 设置" if shutil.which("denial-settings") else "查看自检",
+        )
+        self._denial_conflict_banner.connect("button-clicked", self._on_denial_conflict_clicked)
+        self._denial_conflict_banner.set_revealed(False)
+        toolbar_view.add_top_bar(self._denial_conflict_banner)
+
         # Scrollable main body
         scrolled = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
         clamp = Adw.Clamp(maximum_size=640, tightening_threshold=460)
@@ -969,6 +978,9 @@ class BypassWindow(Adw.ApplicationWindow):
                     "恢复 9V PD" if pd_info.get("recover_supported") else "查看自检"
                 )
 
+            denial_bypass = st.get("denial_bypass", {})
+            self._denial_conflict_banner.set_revealed(kernel_ok and bool(denial_bypass.get("active")))
+
             beh = st.get("charge_behaviour") or "auto"
             usb_online = bool(st.get("usb", {}).get("online"))
             beh_key = (beh, usb_online)
@@ -1295,6 +1307,20 @@ class BypassWindow(Adw.ApplicationWindow):
                 self._toast("Denial 顶栏托盘与后台守护已启动" if res else "顶栏托盘已停止")
 
         self._run_async(_work, _done)
+
+    def _on_denial_conflict_clicked(self, _banner: Adw.Banner) -> None:
+        denial_settings = shutil.which("denial-settings")
+        if denial_settings:
+            try:
+                subprocess.Popen(
+                    [denial_settings, "--page=power"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return
+            except OSError:
+                pass
+        self._on_doctor_clicked()
 
     def _on_recover_pd_clicked(self, _banner: Adw.Banner) -> None:
         pd_info = self._last_status.get("pd", {})

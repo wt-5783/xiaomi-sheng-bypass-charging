@@ -26,6 +26,62 @@ DEFAULT_USB_NAME = "qcom-battmgr-usb"
 DEFAULT_PREFS_PATH = Path.home() / ".config" / "xiaomi-sheng-bypass-charging" / "prefs.json"
 DENIAL_SETTINGS_PATH = Path.home() / ".config" / "denial" / "settings.json"
 
+
+def get_denial_settings_candidates() -> list[Path]:
+    """Return Denial settings paths to inspect read-only (runtime effective doc first)."""
+    override = os.environ.get("SHENG_BYPASS_CHARGING_DENIAL_SETTINGS")
+    if override is not None:
+        return [Path(override)] if override.strip() else []
+    candidates: list[Path] = []
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_runtime:
+        candidates.append(Path(xdg_runtime) / "denial" / "settings.json")
+    candidates.append(DENIAL_SETTINGS_PATH)
+    return candidates
+
+
+def read_denial_bypass_state(settings_path: Path | None = None) -> dict[str, Any]:
+    """Read-only check for whether Denial's built-in bypass charging is enabled.
+
+    Never modifies Denial's configuration; only inspects effective/user JSON so
+    CLI/doctor/GUI can warn about potential write conflicts on `charge_behaviour`.
+    """
+    state: dict[str, Any] = {
+        "present": False,
+        "bypass": False,
+        "bypass_for_apps": False,
+        "active": False,
+        "modes": [],
+        "source": None,
+    }
+    candidates = [settings_path] if settings_path is not None else get_denial_settings_candidates()
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        state["present"] = True
+        state["source"] = str(path)
+        charging = raw.get("charging")
+        if isinstance(charging, dict):
+            bypass = bool(charging.get("bypass", False))
+            for_apps = bool(charging.get("bypassForApps", False))
+            modes: list[str] = []
+            if bypass:
+                modes.append("bypass")
+            if for_apps:
+                modes.append("bypassForApps")
+            state["bypass"] = bypass
+            state["bypass_for_apps"] = for_apps
+            state["active"] = bypass or for_apps
+            state["modes"] = modes
+        return state
+    return state
+
 DEFAULT_PREFS: dict[str, Any] = {
     "auto_android_enabled": False,
     "auto_android_mode": "inhibit-charge",
@@ -436,47 +492,80 @@ def restore_remembered_state_if_needed(
     config_path: Path,
     *,
     prefs_path: Path | None = None,
+    denial_settings_path: Path | None = None,
 ) -> bool:
-    """Login-time fallback: restore saved user prefs if system config wasn't writable."""
+    """Login-time restore for remembered mode/limit without fighting Denial.
+
+    Handles two cases cleanly:
+      1. Read-only `/etc/xiaomi-sheng-bypass-charging.conf` fallback (user prefs
+         strictly newer than system config).
+      2. Compositors such as Denial 0.7.6+ whose `charge_hold` resets
+         `charge_behaviour` to `auto` on session startup even when Denial's own
+         bypass switches are off, overwriting a boot-applied `inhibit-charge` or
+         `inhibit-charge-awake` mode.
+
+    If Denial's own built-in bypass (`charging.bypass` / `charging.bypassForApps`)
+    is explicitly enabled, this function yields without modifying sysfs.
+    """
     beh_path = bat_dir / "charge_behaviour"
     if not beh_path.exists():
         return False
 
-    p_path = prefs_path or get_prefs_path()
-    if not p_path.exists():
+    if read_denial_bypass_state(denial_settings_path).get("active"):
         return False
 
-    prefs = load_prefs(p_path)
+    p_path = prefs_path or get_prefs_path()
+    prefs = load_prefs(p_path) if p_path.exists() else dict(DEFAULT_PREFS)
     if not prefs.get("remember_state", True):
         return False
 
-    saved_mode = str(prefs.get("saved_mode") or "")
-    saved_limit = int(prefs.get("saved_limit") or 0)
-    if saved_mode not in VALID_MODES and not (LIMIT_MIN <= saved_limit <= LIMIT_MAX):
-        return False
+    prefs_mode = str(prefs.get("saved_mode") or "")
+    prefs_limit = int(prefs.get("saved_limit") or 0)
+    prefs_has_state = prefs_mode in VALID_MODES or (LIMIT_MIN <= prefs_limit <= LIMIT_MAX)
 
-    # Only override boot config when user prefs are strictly newer than system config
-    # (i.e. system config was read-only when the user last changed settings).
+    cfg_data: dict[str, Any] | None = None
     if config_path.exists():
         try:
-            if p_path.stat().st_mtime <= config_path.stat().st_mtime + 0.5:
-                return False
-        except OSError:
-            pass
+            cfg_data = load_config(config_path)
+        except BypassError:
+            cfg_data = None
+
+    use_prefs = False
+    if p_path.exists() and prefs_has_state:
+        if cfg_data is None:
+            use_prefs = True
+        else:
+            try:
+                if p_path.stat().st_mtime > config_path.stat().st_mtime + 0.5:
+                    use_prefs = True
+            except OSError:
+                pass
+
+    if use_prefs:
+        target_mode = prefs_mode
+        target_limit = prefs_limit
+    elif cfg_data is not None:
+        target_mode = str(cfg_data.get("mode") or "")
+        target_limit = int(cfg_data.get("limit") or 0)
+    else:
+        return False
+
+    if target_mode not in VALID_MODES and not (LIMIT_MIN <= target_limit <= LIMIT_MAX):
+        return False
 
     applied = False
     live_thr = read_int_optional(bat_dir / "charge_control_end_threshold")
-    if LIMIT_MIN <= saved_limit <= LIMIT_MAX and live_thr != saved_limit:
+    if LIMIT_MIN <= target_limit <= LIMIT_MAX and live_thr != target_limit:
         try:
-            set_limit(bat_dir, saved_limit, allow_pkexec=False)
+            set_limit(bat_dir, target_limit, allow_pkexec=False)
             applied = True
         except BypassError:
             pass
 
     live_mode, _ = parse_bracketed_enum(read_text_optional(beh_path))
-    if saved_mode in VALID_MODES and live_mode != saved_mode:
+    if target_mode in VALID_MODES and live_mode != target_mode:
         try:
-            set_mode(bat_dir, saved_mode, allow_pkexec=False)
+            set_mode(bat_dir, target_mode, allow_pkexec=False)
             applied = True
         except BypassError:
             pass
@@ -570,14 +659,14 @@ def compute_verdict_details(
                 return {
                     "code": "SUPPLEMENTING",
                     "verdict": "SUPPLEMENTING (Fixed PD stuck at 5V/1.6A; 9V PDO2 available)",
-                    "label_zh": "PD 降档 5V · 电池补电中",
+                    "label_zh": "PD 降档 5V · 电池补电",
                     "detail_zh": "Fixed PD 卡在 5V/1.6A（支持 9V），触发 4.6V AICL 限流；可点击「恢复 9V PD」软重协商",
                 }
             return {
                 "code": "SUPPLEMENTING",
                 "verdict": "SUPPLEMENTING (bypass active, load exceeds USB input)",
-                "label_zh": "旁路直供 + 电池补电",
-                "detail_zh": "整机瞬时负载高于当前 USB 功率，电池仅补足差额",
+                "label_zh": "旁路直供 · 电池补电",
+                "detail_zh": "整机瞬时负载高于当前 USB 功率，电池正在补足差额",
             }
         return {
             "code": "INHIBIT_MISMATCH",
@@ -611,14 +700,14 @@ def compute_verdict_details(
         return {
             "code": "DISCHARGING_USB",
             "verdict": "DISCHARGING (Fixed PD stuck at 5V/1.6A; 9V PDO2 available)",
-            "label_zh": "PD 降档 5V · 供电不足",
+            "label_zh": "PD 降档 5V · 电池补电",
             "detail_zh": "Fixed PD 卡在 5V/1.6A（支持 9V），触发 AICL 限流导致电池补电；可点击「恢复 9V PD」软重协商",
         }
     return {
         "code": "DISCHARGING_USB",
         "verdict": "DISCHARGING (USB connected, load exceeds USB input)",
-        "label_zh": "USB 供电不足（电池辅助中）",
-        "detail_zh": "整机功耗高于当前 USB 适配器输入功率",
+        "label_zh": "USB 供电不足 · 电池补电",
+        "detail_zh": "整机功耗高于当前 USB 适配器输入功率，电池正在补足差额",
     }
 
 
@@ -702,6 +791,7 @@ def collect_status(bat_dir: Path, usb_dir: Path, config_path: Path) -> dict[str,
         config_data = {"exists": config_path.exists(), "error": str(exc)}
 
     pd_boost = Path("/etc/systemd/system/multi-user.target.wants/sheng-fixed-pd-boost.service").exists()
+    denial_bypass = read_denial_bypass_state()
 
     return {
         "kernel_supported": kernel_supported,
@@ -717,6 +807,7 @@ def collect_status(bat_dir: Path, usb_dir: Path, config_path: Path) -> dict[str,
             "charge_control_end_threshold": thr_path.exists() and os.access(thr_path, os.W_OK),
         },
         "pd_boost_enabled": pd_boost,
+        "denial_bypass": denial_bypass,
         "battery": {
             "status": bat_status,
             "capacity_pct": bat_cap,
