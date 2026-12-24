@@ -110,8 +110,15 @@ def cmd_status(args: argparse.Namespace) -> int:
     )
     pd_info = data.get("pd", {})
     if pd_info.get("stuck_5v"):
+        reason = pd_info.get("degraded_reason")
+        if reason == "vbus_collapsed":
+            pd_msg = "Fixed PD VBUS collapsed < 6V despite 9V contract"
+        elif reason == "standby_1500ma":
+            pd_msg = "Fixed PD stuck at 9V/1.5A standby while PDO#2 supports >= 2A"
+        else:
+            pd_msg = "Fixed PD stuck at 5V/1.6A while PDO#2 supports 9V"
         print(
-            f"PD warning : {_c('1;33', 'Fixed PD stuck at 5V/1.6A while PDO#2 supports 9V')} "
+            f"PD warning : {_c('1;33', pd_msg)} "
             "(run `sheng-bypass-charging recover-pd`)"
         )
     cfg = data["config"]

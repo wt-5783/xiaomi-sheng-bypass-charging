@@ -259,10 +259,26 @@ class ShengBypassCLITest(unittest.TestCase):
         self.assertEqual(res_rec.returncode, 0, res_rec.stderr)
         self.assertEqual((self.xm / "recover_fixed_pd_9v").read_text().strip(), "1")
 
-        # Once negotiated to 9V (or PPS / pd_verifed=1), stuck_5v must be False
+        # Once negotiated to healthy 9V/2A (or PPS / pd_verifed=1), stuck_5v must be False
         self._write(self.usb / "voltage_max", "9000000\n")
+        self._write(self.usb / "voltage_now", "8800000\n")
+        self._write(self.usb / "current_max", "2000000\n")
         data_9v = json.loads(self.run_cli("status", "--json").stdout)
         self.assertFalse(data_9v["pd"]["stuck_5v"])
+        self.assertIsNone(data_9v["pd"]["degraded_reason"])
+
+        # Stale 9V voltage_max with VBUS collapsed < 6.0V must flag degraded recovery
+        self._write(self.usb / "voltage_now", "4630000\n")
+        data_sag = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertTrue(data_sag["pd"]["stuck_5v"])
+        self.assertEqual(data_sag["pd"]["degraded_reason"], "vbus_collapsed")
+
+        # Stale 9V voltage_max with bSinkPowerStandby=1 (1.5A < 2.0A PDO2) must flag degraded
+        self._write(self.usb / "voltage_now", "8900000\n")
+        self._write(self.usb / "current_max", "1500000\n")
+        data_stby = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertTrue(data_stby["pd"]["stuck_5v"])
+        self.assertEqual(data_stby["pd"]["degraded_reason"], "standby_1500ma")
 
         self._write(self.usb / "voltage_max", "5000000\n")
         self._write(self.xm / "real_type", "PD_PPS\n")
@@ -271,6 +287,22 @@ class ShengBypassCLITest(unittest.TestCase):
         self._write(self.xm / "real_type", "PD\n")
         self._write(self.xm / "pd_verifed", "1\n")
         self.assertFalse(json.loads(self.run_cli("status", "--json").stdout)["pd"]["stuck_5v"])
+
+    def test_limit_hysteresis_hold_reports_limit_active(self) -> None:
+        # LIMIT=95 holding in 5% hysteresis band at 93% with status=Not charging -> LIMIT_ACTIVE
+        self._write(self.bat / "charge_behaviour", "[auto] inhibit-charge inhibit-charge-awake\n")
+        self._write(self.bat / "charge_control_end_threshold", "95\n")
+        self._write(self.bat / "capacity", "93\n")
+        self._write(self.bat / "status", "Not charging\n")
+        self._write(self.bat / "current_now", "0\n")
+        data = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertEqual(data["verdict_code"], "LIMIT_ACTIVE")
+
+        # While still actively charging at 93% toward 95%, status=Charging -> CHARGING
+        self._write(self.bat / "status", "Charging\n")
+        self._write(self.bat / "current_now", "1500000\n")
+        data_chg = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertEqual(data_chg["verdict_code"], "CHARGING")
 
     def test_auto_remember_across_reboot_and_temporary_flag(self) -> None:
         # User sets 95% charge cap and switches to awake bypass -> auto-saved to boot config

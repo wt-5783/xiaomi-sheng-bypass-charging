@@ -608,11 +608,17 @@ def compute_verdict_details(
         }
 
     inhibit_requested = behaviour in ("inhibit-charge", "inhibit-charge-awake")
-    limit_hit = (
-        end_threshold is not None
-        and LIMIT_MIN <= end_threshold < LIMIT_MAX
+    limit_enabled = end_threshold is not None and LIMIT_MIN <= end_threshold < LIMIT_MAX
+    limit_hysteresis_hold = (
+        limit_enabled
         and bat_capacity is not None
-        and bat_capacity >= end_threshold
+        and bat_capacity >= max(0, end_threshold - 5)
+        and bat_status == "Not charging"
+    )
+    limit_hit = (
+        limit_enabled
+        and bat_capacity is not None
+        and (bat_capacity >= end_threshold or limit_hysteresis_hold)
     )
     bypass_expected = inhibit_requested or limit_hit
 
@@ -742,16 +748,28 @@ def collect_status(bat_dir: Path, usb_dir: Path, config_path: Path) -> dict[str,
     recover_node = xm_dir / "recover_fixed_pd_9v"
     pdo2_info = decode_fixed_pdo(xm_pdo2)
     eff_pd_type = xm_real_type or usb_type_active
-    pd_stuck_5v = bool(
+    pd_degraded_reason: str | None = None
+    if (
         usb_online
         and eff_pd_type == "PD"
-        and usb_vmax_uv is not None
-        and 0 < usb_vmax_uv <= 5_000_000
         and pdo2_info is not None
         and pdo2_info["voltage_mv"] == 9000
         and xm_pd_verifed in (None, 0)
         and xm_fastchg_mode in (None, 0)
-    )
+        and usb_vmax_uv is not None
+    ):
+        if 0 < usb_vmax_uv <= 5_000_000:
+            pd_degraded_reason = "stuck_5v"
+        elif usb_vmax_uv >= 9_000_000:
+            if usb_volt_uv is not None and 0 < usb_volt_uv < 6_000_000:
+                pd_degraded_reason = "vbus_collapsed"
+            elif (
+                pdo2_info["current_ma"] >= 2000
+                and usb_cmax_ua is not None
+                and 0 < usb_cmax_ua < 2_000_000
+            ):
+                pd_degraded_reason = "standby_1500ma"
+    pd_stuck_5v = pd_degraded_reason is not None
 
     bat_curr_ma = round(bat_curr_ua / 1000.0, 1) if bat_curr_ua is not None else None
     bat_volt_v = round(bat_volt_uv / 1_000_000.0, 3) if bat_volt_uv is not None else None
@@ -832,6 +850,7 @@ def collect_status(bat_dir: Path, usb_dir: Path, config_path: Path) -> dict[str,
             "pdo2_fixed_mv": pdo2_info["voltage_mv"] if pdo2_info else None,
             "pdo2_fixed_ma": pdo2_info["current_ma"] if pdo2_info else None,
             "stuck_5v": pd_stuck_5v,
+            "degraded_reason": pd_degraded_reason,
             "verify_process": xm_verify_process,
             "recover_supported": recover_node.exists(),
             "recover_writable": recover_node.exists() and os.access(recover_node, os.W_OK),
