@@ -52,7 +52,7 @@ APP_ID = "org.xiaomi.ShengBypassCharging"
 TRAY_SERVICE = "xiaomi-sheng-bypass-charging-tray.service"
 
 MODE_EXPLANATIONS = {
-    "auto": "正常充电模式：遵循下方电量上限保护（100% 表示不限制）。",
+    "auto": "自动充电模式：充至设定上限后自动切入硬件旁路（默认 100% 充满且电流归零后旁路，低于 95% 回充）。",
     "inhibit-charge": "持续硬件旁路：接通 USB-C 时电池电流保持 ~0 mA；重插充电器或休眠唤醒后仍保持旁路。",
     "inhibit-charge-awake": "亮屏旁路模式：使用期间 USB 直供不充电（~0 mA），合盖/休眠自动恢复充电，唤醒切回旁路。",
 }
@@ -704,7 +704,7 @@ class BypassWindow(Adw.ApplicationWindow):
         limit_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         limit_title = Gtk.Label(label="充电电量上限（电池健康保护）", xalign=0, hexpand=True)
         limit_title.add_css_class("heading")
-        self._limit_value_lbl = Gtk.Label(label="不限 (100%)")
+        self._limit_value_lbl = Gtk.Label(label="100% (充满旁路)")
         self._limit_value_lbl.add_css_class("accent-badge")
         limit_hdr.append(limit_title)
         limit_hdr.append(self._limit_value_lbl)
@@ -712,7 +712,7 @@ class BypassWindow(Adw.ApplicationWindow):
 
         preset_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, homogeneous=True)
         self._preset_buttons: dict[int, Gtk.Button] = {}
-        for pct, text in ((60, "60% 插电"), (80, "80% 推荐"), (90, "90% 均衡"), (100, "关闭上限")):
+        for pct, text in ((60, "60% 插电"), (80, "80% 推荐"), (90, "90% 均衡"), (100, "100% 旁路")):
             pbtn = Gtk.Button(label=text)
             pbtn.add_css_class("preset-chip")
             pbtn.connect("clicked", self._on_limit_preset_clicked, pct)
@@ -983,7 +983,7 @@ class BypassWindow(Adw.ApplicationWindow):
 
             beh = st.get("charge_behaviour") or "auto"
             usb_online = bool(st.get("usb", {}).get("online"))
-            beh_key = (beh, usb_online)
+            beh_key = (beh, usb_online, bool(st.get("hardware_bypass_active")))
             if beh_key != self._last_beh_key:
                 self._reset_smoothing()
                 if not usb_online:
@@ -996,7 +996,7 @@ class BypassWindow(Adw.ApplicationWindow):
                 self._status_pill.remove_css_class(cls)
             pill_cls = {
                 "ACTIVE": "pill-emerald",
-                "LIMIT_ACTIVE": "pill-cyan",
+                "LIMIT_ACTIVE": "pill-emerald",
                 "ARMED": "pill-cyan",
                 "CHARGING": "pill-amber",
                 "SUPPLEMENTING": "pill-orange",
@@ -1091,8 +1091,8 @@ class BypassWindow(Adw.ApplicationWindow):
                 self._metric_cap[1].set_label("n/a")
                 self._metric_cap[2].set_label("需内核补丁")
             elif thr >= LIMIT_MAX:
-                self._metric_cap[1].set_label("不限")
-                self._metric_cap[2].set_label("可充至 100%")
+                self._metric_cap[1].set_label("100%")
+                self._metric_cap[2].set_label("充满归零旁路 · 95% 回充")
             else:
                 self._metric_cap[1].set_label(f"{thr}%")
                 self._metric_cap[2].set_label(f"低于 {max(LIMIT_MIN - 5, thr - 5)}% 回充")
@@ -1116,7 +1116,7 @@ class BypassWindow(Adw.ApplicationWindow):
 
             if thr is not None and LIMIT_MIN <= thr <= LIMIT_MAX:
                 self._limit_scale.set_value(thr)
-                self._limit_value_lbl.set_label("不限 (100%)" if thr == LIMIT_MAX else f"{thr}%")
+                self._limit_value_lbl.set_label("100% (充满旁路)" if thr == LIMIT_MAX else f"{thr}%")
                 if thr < LIMIT_MAX and is_bypass_on:
                     self._limit_hint.set_label(
                         f"已记住 {thr}% 上限：关闭旁路后自动恢复此电量保护（低于 {thr - 5}% 回充）"
@@ -1126,7 +1126,9 @@ class BypassWindow(Adw.ApplicationWindow):
                         f"充至 {thr}% 自动转入硬件旁路直供，低于 {thr - 5}% 恢复充电（已同步 UPower）"
                     )
                 else:
-                    self._limit_hint.set_label("当前未限制充电上限（可充至 100%，随时可一键开启 80% 保护）")
+                    self._limit_hint.set_label(
+                        "默认策略：充至 100% 且电流归零后自动转入硬件旁路直供，低于 95% 自动回充"
+                    )
 
             cfg = st.get("config", {})
             if cfg.get("exists") and "error" not in cfg:
@@ -1181,7 +1183,7 @@ class BypassWindow(Adw.ApplicationWindow):
                 self._reset_smoothing()
                 suffix = "（已记忆，重启保留）" if (saved.get("saved_config") or saved.get("saved_prefs")) else ""
                 msg = (
-                    f"已取消充电上限（可充至 100%）{suffix}"
+                    f"充电上限已设为 100%（充满归零后自动旁路，低于 95% 回充）{suffix}"
                     if lim_val == LIMIT_MAX
                     else f"充电上限已设为 {lim_val}%{suffix}"
                 )
@@ -1214,7 +1216,7 @@ class BypassWindow(Adw.ApplicationWindow):
             return
         val = int(round(scale.get_value() / 5.0) * 5)
         val = max(LIMIT_MIN, min(LIMIT_MAX, val))
-        self._limit_value_lbl.set_label("不限 (100%)" if val == LIMIT_MAX else f"{val}%")
+        self._limit_value_lbl.set_label("100% (充满旁路)" if val == LIMIT_MAX else f"{val}%")
         if self._limit_debounce_id is not None:
             GLib.source_remove(self._limit_debounce_id)
         self._limit_debounce_id = GLib.timeout_add(260, self._commit_slider_limit, val)

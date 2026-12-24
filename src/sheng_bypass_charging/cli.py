@@ -67,7 +67,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     if thr is None:
         thr_str = "n/a"
     elif thr == LIMIT_MAX:
-        thr_str = "100% (disabled)"
+        thr_str = "100% (full-charge bypass after 0 mA, 5% hysteresis)"
     elif thr == 0:
         thr_str = "0% (unpatched kernel)"
     else:
@@ -76,7 +76,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     vcode = data.get("verdict_code", "")
     vcolor = {
         "ACTIVE": "1;32",
-        "LIMIT_ACTIVE": "1;36",
+        "LIMIT_ACTIVE": "1;32",
         "ARMED": "1;36",
         "SUPPLEMENTING": "1;33",
         "CHARGING": "1;33",
@@ -191,7 +191,7 @@ def cmd_limit(args: argparse.Namespace) -> int:
     if not getattr(args, "temporary", False):
         remember_charge_state(bat_dir, config_path, limit=limit)
     if limit == LIMIT_MAX:
-        print("Charge limit disabled (charge_control_end_threshold=100)")
+        print("Charge cap set to 100% (full-charge hardware bypass after 0 mA, resume below 95%)")
     else:
         print(f"Charge limit set to {limit}% (bypass above {limit}%, resume below {limit - 5}%)")
     return 0
@@ -507,7 +507,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_limit = sub.add_parser(
         "limit",
-        help="Set SOC charge cap (20..99, 5%% hysteresis) or 'off'/100 to disable.",
+        help="Set SOC charge cap (20..99, 5%% hysteresis) or 100/'off' for full-charge auto-bypass.",
     )
     p_limit.add_argument("percent", help="Target percentage (20..100) or 'off'.")
     p_limit.add_argument("--temporary", action="store_true", help="Do not save this change across reboots.")

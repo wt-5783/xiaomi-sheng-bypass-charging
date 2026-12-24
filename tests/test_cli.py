@@ -304,6 +304,42 @@ class ShengBypassCLITest(unittest.TestCase):
         data_chg = json.loads(self.run_cli("status", "--json").stdout)
         self.assertEqual(data_chg["verdict_code"], "CHARGING")
 
+    def test_full_charge_auto_bypass_100_and_hysteresis(self) -> None:
+        # 1. LIMIT=100 still in CV taper at 100% (bypass_active=0, +450 mA) -> CHARGING
+        self._write(self.bat / "charge_behaviour", "[auto] inhibit-charge inhibit-charge-awake\n")
+        self._write(self.bat / "charge_control_end_threshold", "100\n")
+        self._write(self.bat / "capacity", "100\n")
+        self._write(self.bat / "status", "Charging\n")
+        self._write(self.bat / "current_now", "450000\n")
+        self._write(self.xm / "bypass_active", "0\n")
+        d1 = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertEqual(d1["verdict_code"], "CHARGING")
+        self.assertFalse(d1["hardware_bypass_active"])
+
+        # 2. Once tapered to ~0 mA and kernel latches 0xdb=1 (status=Full, bypass_active=1) -> LIMIT_ACTIVE
+        self._write(self.bat / "status", "Full\n")
+        self._write(self.bat / "current_now", "0\n")
+        self._write(self.xm / "bypass_active", "1\n")
+        d2 = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertEqual(d2["verdict_code"], "LIMIT_ACTIVE")
+        self.assertTrue(d2["hardware_bypass_active"])
+        self.assertIn("充满旁路", d2["verdict_label_zh"])
+
+        # 3. Hysteresis hold band (97%, status=Not charging, bypass_active=1) -> stays LIMIT_ACTIVE
+        self._write(self.bat / "capacity", "97\n")
+        self._write(self.bat / "status", "Not charging\n")
+        d3 = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertEqual(d3["verdict_code"], "LIMIT_ACTIVE")
+        self.assertTrue(d3["hardware_bypass_active"])
+
+        # 4. Naturally full without hardware bypass (bypass_active=0) -> stays FULL (white dot)
+        self._write(self.bat / "capacity", "100\n")
+        self._write(self.bat / "status", "Full\n")
+        self._write(self.xm / "bypass_active", "0\n")
+        d4 = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertEqual(d4["verdict_code"], "FULL")
+        self.assertFalse(d4["hardware_bypass_active"])
+
     def test_auto_remember_across_reboot_and_temporary_flag(self) -> None:
         # User sets 95% charge cap and switches to awake bypass -> auto-saved to boot config
         res1 = self.run_cli("limit", "95")

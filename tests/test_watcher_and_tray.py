@@ -347,6 +347,29 @@ class TrayAndMenuVariantTest(unittest.TestCase):
         )
         self.assertEqual(s6["group"], "bypass")
 
+        # Full-charge kernel hardware bypass latch (MODE=auto, hardware_bypass_active False -> True)
+        # must also switch immediately to green full ring + plug with 0 debounce delay.
+        deb2 = BypassTrayDaemon(GLib.MainLoop())
+        full_chg = {
+            **base_st,
+            "hardware_bypass_active": False,
+            "battery": {"capacity_pct": 100, "status": "Charging", "current_ma": 300.0},
+            "verdict_code": "CHARGING",
+        }
+        _, f1 = deb2._stabilize_icon_vcode(full_chg, prefer_dark=True)
+        self.assertEqual(f1["group"], "charging")
+        _, f2 = deb2._stabilize_icon_vcode(
+            {
+                **full_chg,
+                "hardware_bypass_active": True,
+                "battery": {"capacity_pct": 100, "status": "Full", "current_ma": 0.0},
+                "verdict_code": "LIMIT_ACTIVE",
+            },
+            prefer_dark=True,
+        )
+        self.assertEqual(f2["group"], "bypass")
+        self.assertEqual(f2["glyph"], "plug")
+
         for vcode in ("ACTIVE", "LIMIT_ACTIVE", "CHARGING", "SUPPLEMENTING", "DISCHARGING_USB", "ARMED", "DISCHARGING", "FULL", "IDLE", "UNPATCHED"):
             for dark in (True, False):
                 doc = render_tray_icon_svg(vcode, 65, prefer_dark=dark)

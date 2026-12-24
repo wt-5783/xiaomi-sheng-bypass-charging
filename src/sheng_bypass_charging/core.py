@@ -357,7 +357,7 @@ def save_config(config_path: Path, mode: str, limit: int, *, allow_pkexec: bool 
         "# MODE: auto | inhibit-charge | inhibit-charge-awake\n"
         f"MODE={mode}\n"
         "#\n"
-        "# LIMIT: 20..99 (stop charging & bypass at LIMIT%, 5% hysteresis) | 100 (disabled)\n"
+        "# LIMIT: 20..99 (bypass at LIMIT%, 5% hysteresis) | 100 (full-charge bypass after 0 mA, 5% hysteresis)\n"
         f"LIMIT={limit}\n"
     )
     try:
@@ -598,6 +598,7 @@ def compute_verdict_details(
     bat_current_ma: float | None,
     usb_online: bool | None,
     pd_stuck_5v: bool = False,
+    kernel_bypass_active: bool = False,
 ) -> dict[str, str]:
     if not kernel_supported:
         return {
@@ -613,14 +614,19 @@ def compute_verdict_details(
         limit_enabled
         and bat_capacity is not None
         and bat_capacity >= max(0, end_threshold - 5)
-        and bat_status == "Not charging"
+        and (kernel_bypass_active or bat_status == "Not charging")
     )
     limit_hit = (
         limit_enabled
         and bat_capacity is not None
         and (bat_capacity >= end_threshold or limit_hysteresis_hold)
     )
-    bypass_expected = inhibit_requested or limit_hit
+    full_bypass_active = (
+        not inhibit_requested
+        and end_threshold == LIMIT_MAX
+        and kernel_bypass_active
+    )
+    bypass_expected = inhibit_requested or limit_hit or full_bypass_active
 
     if not usb_online:
         if inhibit_requested:
@@ -653,6 +659,13 @@ def compute_verdict_details(
                     "verdict": "ACTIVE (hardware bypass: ~0 mA battery, USB powering system)",
                     "label_zh": "硬件旁路直供中",
                     "detail_zh": "电池电流 ~0 mA，USB 经 PM8550B Buck 直供整机",
+                }
+            if full_bypass_active:
+                return {
+                    "code": "LIMIT_ACTIVE",
+                    "verdict": "ACTIVE (full-charge hardware bypass: ~0 mA battery, USB powering system)",
+                    "label_zh": "充满旁路直供中 (100%)",
+                    "detail_zh": "电量已充满且电流归零，USB 硬件直供整机（低于 95% 自动回充）",
                 }
             return {
                 "code": "LIMIT_ACTIVE",
@@ -745,6 +758,7 @@ def collect_status(bat_dir: Path, usb_dir: Path, config_path: Path) -> dict[str,
     xm_pd_verifed = read_int_optional(xm_dir / "pd_verifed")
     xm_fastchg_mode = read_int_optional(xm_dir / "fastchg_mode")
     xm_verify_process = read_int_optional(xm_dir / "verify_process")
+    xm_bypass_active = read_int_optional(xm_dir / "bypass_active")
     recover_node = xm_dir / "recover_fixed_pd_9v"
     pdo2_info = decode_fixed_pdo(xm_pdo2)
     eff_pd_type = xm_real_type or usb_type_active
@@ -801,6 +815,7 @@ def collect_status(bat_dir: Path, usb_dir: Path, config_path: Path) -> dict[str,
         bat_current_ma=bat_curr_ma,
         usb_online=bool(usb_online) if usb_online is not None else None,
         pd_stuck_5v=pd_stuck_5v,
+        kernel_bypass_active=bool(xm_bypass_active),
     )
 
     try:
@@ -820,6 +835,7 @@ def collect_status(bat_dir: Path, usb_dir: Path, config_path: Path) -> dict[str,
         "charge_behaviour": beh_active,
         "available_behaviours": beh_available,
         "charge_control_end_threshold": end_thr,
+        "hardware_bypass_active": bool(xm_bypass_active) if xm_bypass_active is not None else None,
         "writable": {
             "charge_behaviour": beh_path.exists() and os.access(beh_path, os.W_OK),
             "charge_control_end_threshold": thr_path.exists() and os.access(thr_path, os.W_OK),

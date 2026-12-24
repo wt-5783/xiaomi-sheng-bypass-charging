@@ -16,7 +16,7 @@ Hardware bypass charging (`charge_behaviour`), SOC charge limiting (`charge_cont
 | 功能 | ADSP Vendor Property | 硬件动作 | 映射的标准 Linux ABI |
 |---|---|---|---|
 | **即时硬件旁路供电** | `0xdb` (`XM_BATT_CHARGING_SUSPEND_BATTERY`, `project == 8`) | `SmartchgVoterClient` 投 `fcc_0 = 0 mA`、保持 `iusb0_tot` 开放、写 PM8550B SPMI `0x2646 bit 0 = 0`（关闭充电路径，USB 经 Buck 直供 `VPH_PWR`，电池电流归零） | `charge_behaviour` = `inhibit-charge` / `inhibit-charge-awake` |
-| **电量上限旁路（电池保护）** | `0x70` (`XM_BATT_SMART_CHG`)，编码 `(SOC << 16) \| 0x3`，退出写 `0x2` | 达到目标电量后通过同一 `fcc_0 = 0` + `0x2646 = 0` 路径切入硬件旁路（固件内置 5% 迟滞） | `charge_control_end_threshold` (`20..100`) |
+| **电量上限旁路 & 充满自动旁路** | `0xdb`（实时基于 Linux 电量计控制，`20..100`）+ `0x70`（`<100` 休眠兜底） | 设 `20..99%` 时达到目标电量即切入 `0xdb` 硬件旁路（5% 迟滞回充）；默认 `100%` 时先充至 `100%` 且电流自然归零（`~0 mA`），随后自动锁入 `0xdb` 硬件旁路直供整机，跌至 `≤ 95%` 再回充 | `charge_control_end_threshold` (`20..100`) + `xiaomi/bypass_active` |
 | **Fixed PD 5V 降档自动恢复 9V** | `0x18` (`XM_BATT_PD_VERIFED = 0`) + `0x13` (`XM_BATT_VDM_CMD_REMOVE_COMPENSATION = 0`) 两阶段恢复 | 绕过 ADSP `icm_ncp_stby` 98% SOC / 停充死锁、`icm_scp_inov_main` 漏重试缺陷以及 `pe_vdm_cust_cmd_ack_init` 状态 152（非小米扩展坞回显单对象 VDM 导致的 PD Policy Engine 死锁），在不拔线、不断 VBUS/USB/DP 的前提下 50 ms 解锁 PE 并将卡在 `5V/1.6A` 的 Fixed PD 扩展坞恢复至 `9V/2A` | 内核自动守护 + `xiaomi/recover_fixed_pd_9v` / `recover-pd` |
 
 > **安全设计说明**
@@ -37,7 +37,7 @@ Hardware bypass charging (`charge_behaviour`), SOC charge limiting (`charge_cont
 - **Denial 顶栏原生托盘与后台守护（`sheng-bypass-charging-tray`）**
   - 纯 `Gio.DBus` + **纯矢量 SVG**（`IconName` / `IconThemePath` 自适应 Denial 深浅色主题，无 HiDPI 缩放模糊，并附 `36×36` Cairo 位图后备）实现 `StatusNotifierItem` 与 `com.canonical.dbusmenu`（无 GTK3 依赖），原生融入 Denial 顶栏磨砂玻璃菜单：
     - **正交环形状态图标（形状 = 供电模式，红/黄/绿/白 = 能量流向）**：
-      - **翡翠绿满环 + 插头**：硬件旁路直供中（手动旁路与上限旁路统一，~0 mA）
+      - **翡翠绿满环 + 插头**：硬件旁路直供中（手动旁路、上限旁路及默认 100% 充满归零旁路统一，~0 mA）
       - **琥珀黄进度环 + 闪电**：正常充电中
       - **珊瑚红进度环 + 插头 / 闪电**：电池正在掉电（旁路电池补电 / 充电器功率不足）
       - **灰白进度环 + 圆点**：电池供电、自然充满（满圈圆点）及模块未加载时的真实电量兜底
@@ -78,7 +78,7 @@ xiaomi-sheng-bypass-charging/
 ├── polkit/
 │   └── org.xiaomi.sheng-bypass-charging.policy
 ├── config/
-│   └── xiaomi-sheng-bypass-charging.conf     # 开机默认策略（默认安全：MODE=auto, LIMIT=100）
+│   └── xiaomi-sheng-bypass-charging.conf     # 开机默认策略（MODE=auto, LIMIT=100 充满归零后自动旁路）
 ├── udev/
 │   └── 90-xiaomi-sheng-bypass-charging.rules # 允许 wheel/sudo/plugdev 用户免 sudo 切换
 ├── systemd/
@@ -149,7 +149,7 @@ sheng-bypass-charging on --awake           # 亮屏旁路，休眠自动恢复�
 sheng-bypass-charging off                  # 关闭旁路，恢复正常充电（或已设电量上限）
 sheng-bypass-charging toggle               # 快捷切换
 sheng-bypass-charging limit 80             # 80% 停充转旁路（75% 以下回充）
-sheng-bypass-charging limit off            # 取消充电上限
+sheng-bypass-charging limit off            # 恢复默认 100%（充满且电流归零后自动旁路，95% 以下回充）
 sheng-bypass-charging recover-pd           # 软恢复卡在 5V/1.6A 的 Fixed PD 至 9V/2A（不断 USB/DP）
 sheng-bypass-charging run -- <cmd...>      # 运行高负载/Steam 游戏期间自动旁路，退出还原
 sheng-bypass-charging persist --pkexec --limit 80 --mode auto

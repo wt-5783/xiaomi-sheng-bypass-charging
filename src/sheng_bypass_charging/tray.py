@@ -708,6 +708,7 @@ class BypassTrayDaemon:
             bool(st.get("kernel_supported")),
             st.get("charge_behaviour"),
             usb_online,
+            bool(st.get("hardware_bypass_active")),
         )
         raw_spec = _resolve_tray_visual(
             vcode,
@@ -1021,7 +1022,7 @@ class BypassTrayDaemon:
             self._menu_item(
                 ID_LIMIT_100,
                 {
-                    "label": GLib.Variant("s", "不限制 (100%)"),
+                    "label": GLib.Variant("s", "100%（充满归零旁路，默认）"),
                     "enabled": GLib.Variant("b", kernel_ok),
                     "visible": GLib.Variant("b", True),
                     "toggle-type": GLib.Variant("s", "radio"),
@@ -1030,7 +1031,7 @@ class BypassTrayDaemon:
             ),
         ]
 
-        thr_desc = f"{thr}%" if (isinstance(thr, int) and thr < LIMIT_MAX) else "不限"
+        thr_desc = f"{thr}%" if (isinstance(thr, int) and thr < LIMIT_MAX) else "100% 充满旁路"
         auto_label = (
             f"Android/游戏自动旁路（触发中: {self._auto_ctrl.active_trigger}）"
             if self._auto_ctrl.active_trigger
